@@ -1,6 +1,6 @@
 import { LyrionixError, ToolExecutionError } from "../errors/index.js";
-import type { JsonSchema } from "../standard-schema.js";
-import { formatSchemaPath, isStandardSchema } from "../standard-schema.js";
+import { cancelledError } from "../kit/abort.js";
+import { extractStandardJsonSchema, formatSchemaPath } from "../standard-schema.js";
 import type { ToolDefinitionForModel } from "../provider/contract.js";
 import {
   DEFAULT_MAX_OUTPUT_CHARS,
@@ -14,7 +14,7 @@ import {
  * otherwise a validator may expose one via its Standard Schema extension.
  */
 export function toWireTool(tool: ToolDefinition, provider: string): ToolDefinitionForModel {
-  const schema = tool.inputJsonSchema ?? schemaExtension(tool.inputSchema);
+  const schema = tool.inputJsonSchema ?? extractStandardJsonSchema(tool.inputSchema);
   if (schema === undefined) {
     throw new LyrionixError({
       message: `Tool "${tool.name}" has no JSON Schema for the ${provider} wire format. Pass \`inputJsonSchema\` on the tool definition: Standard Schema standardizes validation, not JSON Schema introspection.`,
@@ -24,18 +24,6 @@ export function toWireTool(tool: ToolDefinition, provider: string): ToolDefiniti
     });
   }
   return { name: tool.name, description: tool.description, inputSchema: schema };
-}
-
-function schemaExtension(schema: unknown): JsonSchema | undefined {
-  if (!isStandardSchema(schema)) return undefined;
-  const extension = (schema["~standard"] as { jsonSchema?: unknown }).jsonSchema;
-  if (typeof extension === "function") {
-    const produced = (extension as () => unknown)();
-    return typeof produced === "object" && produced !== null ? (produced as JsonSchema) : undefined;
-  }
-  return typeof extension === "object" && extension !== null
-    ? (extension as JsonSchema)
-    : undefined;
 }
 
 export async function validateToolInput(
@@ -111,11 +99,18 @@ export async function executeTool(options: ExecuteToolOptions): Promise<ExecuteT
   const timeoutController = new AbortController();
   const toolSignal = AbortSignal.any([context.signal, timeoutController.signal]);
   let timedOut = false;
+  let cancelled = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
 
-  // A tool that ignores the abort signal must still be bounded, so the timeout
-  // races the execution rather than only signalling it.
-  const timeoutPromise = new Promise<never>((_, reject) => {
+  // A tool that ignores the abort signal must still be bounded, so both the
+  // timeout and caller cancellation race the execution rather than only signalling.
+  const abortOrTimeout = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      cancelled = true;
+      reject(cancelledError(provider));
+    };
+    context.signal.addEventListener("abort", onAbort, { once: true });
     timer = setTimeout(() => {
       timedOut = true;
       timeoutController.abort(new Error("tool timeout"));
@@ -126,30 +121,36 @@ export async function executeTool(options: ExecuteToolOptions): Promise<ExecuteT
   try {
     const output = await Promise.race([
       Promise.resolve(tool.execute(input, { ...context, signal: toolSignal })),
-      timeoutPromise,
+      abortOrTimeout,
     ]);
     return { output: boundOutput(tool, output), isError: false, durationMs: Date.now() - started };
   } catch (error) {
     const isTimeout = timedOut;
+    const isCancelled = cancelled || context.signal.aborted;
+    const reason = isTimeout ? "timeout" : isCancelled ? "cancelled" : "execution";
     return {
       output: {
         error: true,
         ...(isTimeout ? { timeout: true } : {}),
+        ...(isCancelled && !isTimeout ? { cancelled: true } : {}),
         message: error instanceof Error ? error.message : String(error),
       },
       isError: true,
       error: new ToolExecutionError({
         message: isTimeout
           ? `Tool "${tool.name}" timed out after ${timeoutMs}ms.`
-          : `Tool "${tool.name}" failed: ${error instanceof Error ? error.message : String(error)}`,
+          : isCancelled
+            ? `Tool "${tool.name}" was cancelled.`
+            : `Tool "${tool.name}" failed: ${error instanceof Error ? error.message : String(error)}`,
         provider,
-        details: { toolName: tool.name, reason: isTimeout ? "timeout" : "execution" },
+        details: { toolName: tool.name, reason },
         cause: error,
       }),
       durationMs: Date.now() - started,
     };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (onAbort) context.signal.removeEventListener("abort", onAbort);
   }
 }
 

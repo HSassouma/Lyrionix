@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { Lyrionix, tool, LyrionixError } from "../src/index.js";
+import { openai } from "../src/openai.js";
 import { mockProvider } from "../src/testing.js";
-import { objectSchema, testSchema } from "./helpers.js";
+import { fakeFetch, jsonResponse, objectSchema, testSchema } from "./helpers.js";
 
 const weatherTool = (execute: (input: { city: string }) => unknown) =>
   tool({
@@ -375,5 +376,68 @@ describe("tool calling", () => {
 
     expect(result.toolExecutions[0]).toMatchObject({ toolName: "ghost", isError: true });
     expect(result.toolExecutions[0]?.error).toBeInstanceOf(LyrionixError);
+  });
+
+  it("rejects malformed JSON tool arguments even when the tool schema accepts any object", async () => {
+    let executed = false;
+    const transport = fakeFetch([
+      jsonResponse({
+        id: "chatcmpl_bad_args",
+        model: "gpt-4.1",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "call_bad",
+                  type: "function",
+                  function: { name: "permissive", arguments: '{"broken":' },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      }),
+      jsonResponse({
+        id: "chatcmpl_done",
+        model: "gpt-4.1",
+        choices: [
+          { index: 0, message: { role: "assistant", content: "recovered" }, finish_reason: "stop" },
+        ],
+      }),
+    ]);
+    const ai = new Lyrionix({
+      providers: { openai: openai({ apiKey: "sk-test", fetch: transport.fetch }) },
+      retry: false,
+    });
+
+    const result = await ai.generate({
+      model: "openai/gpt-4.1",
+      prompt: "run",
+      tools: [
+        tool({
+          name: "permissive",
+          description: "accepts any object",
+          inputSchema: objectSchema([]),
+          inputJsonSchema: { type: "object" },
+          execute: () => {
+            executed = true;
+            return "ran";
+          },
+        }),
+      ],
+    });
+
+    expect(executed).toBe(false);
+    expect(result.toolExecutions[0]).toMatchObject({
+      toolCallId: "call_bad",
+      isError: true,
+      reason: "validation",
+    });
+    expect(result.text).toBe("recovered");
   });
 });

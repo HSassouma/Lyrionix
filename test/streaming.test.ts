@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { Lyrionix, tool } from "../src/index.js";
+import { openai } from "../src/openai.js";
 import { assertStreamInvariants, mockProvider } from "../src/testing.js";
+import { unknownCapabilities } from "../src/model/types.js";
 import type { StreamEvent } from "../src/stream/events.js";
+import type { ModelStreamPart } from "../src/provider/contract.js";
+import { fakeFetch, sseEvent } from "./helpers.js";
 
 async function collect(stream: AsyncIterable<StreamEvent>): Promise<StreamEvent[]> {
   const events: StreamEvent[] = [];
@@ -86,6 +90,14 @@ describe("streaming", () => {
         event.type === "stream-error",
     );
     expect(errorEvent?.error.code).toBe("CANCELLED");
+
+    const firstText = events.find(
+      (event): event is Extract<StreamEvent, { type: "text-delta" }> => event.type === "text-delta",
+    );
+    expect(firstText).toBeDefined();
+    const result = await stream.result();
+    expect(result.text).toBe(firstText?.delta);
+    expect(result.message.parts).toEqual([{ type: "text", text: firstText?.delta }]);
   });
 
   it("reports a provider failure as stream-error and stream-end failed", async () => {
@@ -222,5 +234,188 @@ describe("streaming", () => {
 
     const history = await ai.conversations.history(conversation.id);
     expect(history[1]?.status).toBe("cancelled");
+    const parts = history[1]?.parts ?? [];
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).toMatchObject({ type: "text" });
+    expect((parts[0] as { text: string }).text.length).toBeGreaterThan(0);
+  });
+
+  it("preserves partial text and discards incomplete tool calls when breaking early or aborting SSE", async () => {
+    const encoder = new TextEncoder();
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(sseEvent({ choices: [{ delta: { content: "Partial " } }] })),
+        );
+        controller.enqueue(
+          encoder.encode(
+            sseEvent({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_incomplete",
+                        function: { name: "run_cmd", arguments: '{"cmd":' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+        );
+        // Leave the stream open without closing so abort must cancel the reader.
+      },
+    });
+
+    let executed = false;
+    const transport = fakeFetch([
+      () =>
+        new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    ]);
+    const ai = new Lyrionix({
+      providers: { openai: openai({ apiKey: "sk-test", fetch: transport.fetch }) },
+      retry: false,
+    });
+    const conversation = await ai.conversations.create({});
+    const controller = new AbortController();
+
+    const stream = ai.stream({
+      conversationId: conversation.id,
+      model: "openai/gpt-4.1",
+      message: { role: "user", content: "hi" },
+      signal: controller.signal,
+      tools: [
+        tool({
+          name: "run_cmd",
+          description: "run",
+          inputSchema: {
+            "~standard": { version: 1, vendor: "t", validate: (v) => ({ value: v }) },
+          },
+          inputJsonSchema: { type: "object" },
+          execute: () => {
+            executed = true;
+            return "ran";
+          },
+        }),
+      ],
+    });
+
+    for await (const event of stream) {
+      if (event.type === "text-delta") {
+        setTimeout(() => controller.abort(), 5);
+      }
+    }
+
+    const result = await stream.result();
+    expect(executed).toBe(false);
+    expect(result.text).toBe("Partial ");
+    expect(result.message.status).toBe("cancelled");
+    expect(result.message.parts).toEqual([{ type: "text", text: "Partial " }]);
+
+    const history = await ai.conversations.history(conversation.id);
+    expect(history[1]?.status).toBe("cancelled");
+    expect(history[1]?.parts).toEqual([{ type: "text", text: "Partial " }]);
+  });
+
+  it("finalizes and persists a cancelled conversation turn when breaking out of for-await", async () => {
+    const provider = mockProvider({
+      scripts: [{ text: "alpha beta gamma delta", stream: { chunkDelayMs: 5 } }],
+    });
+    const ai = new Lyrionix({ providers: { mock: provider } });
+    const conversation = await ai.conversations.create({});
+
+    const stream = ai.stream({
+      conversationId: conversation.id,
+      model: "mock/mock-model",
+      message: { role: "user", content: "hi" },
+    });
+
+    for await (const event of stream) {
+      if (event.type === "text-delta") break;
+    }
+
+    const result = await stream.result();
+    expect(result.message.status).toBe("cancelled");
+    expect(result.persisted).toBe(true);
+    expect(result.text.length).toBeGreaterThan(0);
+
+    const history = await ai.conversations.history(conversation.id);
+    expect(history[1]?.status).toBe("cancelled");
+    expect(history[1]?.parts[0]).toMatchObject({ type: "text" });
+  });
+
+  it("discards an unclosed tool call if an adapter emits finish without tool-call-end", async () => {
+    let executed = false;
+    const unclosedAdapter = {
+      providerId: "unclosed",
+      browserAccess: "direct" as const,
+      listModels: () => ["m1"],
+      model: () => ({
+        providerId: "unclosed",
+        modelId: "m1",
+        capabilities: { ...unknownCapabilities(), streaming: true, tools: true },
+        browserAccess: "direct" as const,
+        generate: async () => ({
+          content: [],
+          finishReason: "stop" as const,
+          usage: { source: "unavailable" as const },
+        }),
+        stream: async () => ({
+          parts: (async function* (): AsyncGenerator<ModelStreamPart> {
+            yield { type: "text-delta", delta: "ok", partIndex: 0 };
+            yield { type: "tool-call-start", toolCallId: "c1", toolName: "ping", partIndex: 1 };
+            yield { type: "tool-call-delta", toolCallId: "c1", argumentsDelta: '{"incomplete":' };
+            yield {
+              type: "finish",
+              finishReason: "length",
+              usage: { source: "unavailable" },
+            };
+          })(),
+        }),
+      }),
+    };
+
+    const ai = new Lyrionix({ providers: { unclosed: unclosedAdapter } });
+    const result = await ai
+      .stream({
+        model: "unclosed/m1",
+        prompt: "hi",
+        tools: [
+          tool({
+            name: "ping",
+            description: "ping",
+            inputSchema: {
+              "~standard": { version: 1, vendor: "t", validate: (v) => ({ value: v }) },
+            },
+            inputJsonSchema: { type: "object" },
+            execute: () => {
+              executed = true;
+              return "pong";
+            },
+          }),
+        ],
+      })
+      .result();
+
+    expect(executed).toBe(false);
+    expect(result.toolExecutions).toHaveLength(0);
+    expect(result.message.parts).toEqual([{ type: "text", text: "ok" }]);
+    expect(result.warnings.some((w) => /incomplete tool call/i.test(w.message))).toBe(true);
+  });
+
+  it("emits valid stream invariants when setup fails on a non-conversation stream", async () => {
+    const provider = mockProvider({ capabilities: { streaming: false } });
+    const ai = new Lyrionix({ providers: { mock: provider } });
+
+    const events = await collect(ai.stream({ model: "mock/mock-model", prompt: "hi" }));
+    assertStreamInvariants(events);
+    expect(events.at(-1)).toMatchObject({ type: "stream-end", status: "failed" });
+    const err = events.find(
+      (e): e is Extract<StreamEvent, { type: "stream-error" }> => e.type === "stream-error",
+    );
+    expect(err?.error.code).toBe("UNSUPPORTED_FEATURE");
   });
 });
