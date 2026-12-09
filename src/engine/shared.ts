@@ -1,12 +1,13 @@
 import { LyrionixError, ToolExecutionError, UnsupportedFeatureError } from "../errors/index.js";
-import { cancelledError, timeoutError } from "../kit/abort.js";
+import { cancelledError, withTimeout } from "../kit/abort.js";
+import { isUnparsedToolInput } from "../kit/provider.js";
 import type { LyrionixError as LyrionixErrorType } from "../errors/index.js";
 import type { Logger } from "../logging.js";
 import { emitLog } from "../logging.js";
-import { withTimeout } from "../kit/abort.js";
 import type { LanguageModel, ModelRequest, ModelResponse } from "../provider/contract.js";
 import type { ToolDefinition, ToolExecutionRecord } from "../tools/types.js";
 import { executeTool, validateToolInput } from "../tools/runtime.js";
+import { timeoutError } from "../kit/abort.js";
 import type { ContentPart, ToolCallPart, ToolResultPart } from "../model/types.js";
 import { newId, nowIso } from "../model/parts.js";
 import type { RetryPolicy } from "./retry.js";
@@ -159,6 +160,28 @@ export async function runToolCalls(
     }
 
     const started = Date.now();
+    if (isUnparsedToolInput(call.input, call.inputRaw)) {
+      const error = new ToolExecutionError({
+        message: `Invalid JSON arguments for tool "${call.toolName}".`,
+        provider: context.provider,
+        details: { toolName: call.toolName, reason: "validation" },
+      });
+      const output = { error: true, message: error.message };
+      const record: ToolExecutionRecord = {
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        input: call.input,
+        output,
+        isError: true,
+        reason: "validation",
+        durationMs: 0,
+        error,
+      };
+      records.push(record);
+      context.ledger.set(call.toolCallId, record);
+      return toResultPart(call, output, true);
+    }
+
     let input: unknown;
     try {
       input = await validateToolInput(tool, call.input, context.provider);
@@ -219,6 +242,28 @@ export async function runToolCalls(
         output,
         isError: true,
         reason: "denied",
+        durationMs: Date.now() - started,
+        error,
+      };
+      records.push(record);
+      context.ledger.set(call.toolCallId, record);
+      return toResultPart(call, output, true);
+    }
+
+    if (context.signal.aborted) {
+      const output = { cancelled: true };
+      const error = new ToolExecutionError({
+        message: `Tool "${call.toolName}" was cancelled before execution.`,
+        provider: context.provider,
+        details: { toolName: call.toolName, reason: "cancelled" },
+      });
+      const record: ToolExecutionRecord = {
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        input,
+        output,
+        isError: true,
+        reason: "cancelled",
         durationMs: Date.now() - started,
         error,
       };

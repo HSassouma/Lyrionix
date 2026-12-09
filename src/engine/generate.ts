@@ -1,4 +1,5 @@
-import { LyrionixError, ToolExecutionError } from "../errors/index.js";
+import { ToolExecutionError } from "../errors/index.js";
+import { cancelledError } from "../kit/abort.js";
 import type { Logger } from "../logging.js";
 import type {
   ContentPart,
@@ -11,7 +12,11 @@ import type {
 import { messageText, newId, nowIso, partsOfType } from "../model/parts.js";
 import type { LanguageModel, ModelRequest } from "../provider/contract.js";
 import type { ToolDefinition, ToolExecutionRecord } from "../tools/types.js";
-import { validateStructuredOutput, type OutputRequest } from "../output.js";
+import {
+  isProviderEnforcedOutput,
+  validateStructuredOutput,
+  type OutputRequest,
+} from "../output.js";
 import { sumUsage } from "./usage.js";
 import { assertApprovalHandlers, callModel, runToolCalls } from "./shared.js";
 import type { RetryPolicy } from "./retry.js";
@@ -84,6 +89,7 @@ export async function runGenerate(options: RunGenerateOptions): Promise<Generate
       },
       stepRequest,
     );
+    if (options.signal?.aborted) throw cancelledError(provider, model);
     requestAttempts += 1;
 
     if (response.warnings) warnings.push(...response.warnings);
@@ -119,7 +125,7 @@ export async function runGenerate(options: RunGenerateOptions): Promise<Generate
       break;
     }
 
-    assertNotCancelled(options.signal, provider, model);
+    if (options.signal?.aborted) throw cancelledError(provider, model);
 
     const outcome = await runToolCalls(calls, {
       tools: toolMap,
@@ -181,7 +187,11 @@ export async function runGenerate(options: RunGenerateOptions): Promise<Generate
     const validated = await validateStructuredOutput(options.output, text, {
       provider,
       model,
-      providerEnforced: options.capabilities.structuredOutput === "native",
+      providerEnforced: isProviderEnforcedOutput(
+        options.request.output,
+        options.capabilities,
+        warnings,
+      ),
     });
     output = validated.value;
     providerEnforcedOutput = validated.providerEnforced;
@@ -211,21 +221,6 @@ export async function runGenerate(options: RunGenerateOptions): Promise<Generate
     ...(providerMetadata === undefined ? {} : { providerMetadata }),
     ...(raw === undefined ? {} : { raw }),
   };
-}
-
-function assertNotCancelled(
-  signal: AbortSignal | undefined,
-  provider: string,
-  model: string,
-): void {
-  if (signal?.aborted) {
-    throw new LyrionixError({
-      message: "Request was cancelled.",
-      code: "CANCELLED",
-      provider,
-      model,
-    });
-  }
 }
 
 export { ToolExecutionError };

@@ -201,7 +201,7 @@ export class Lyrionix {
     const record = this.#capabilities.get(ref);
     if (record.provenance.source !== "default") return record;
     const adapter = this.#providers.get(ref.provider);
-    if (!adapter) return record;
+    if (!adapter || !adapter.listModels().includes(ref.model)) return record;
     return {
       provider: ref.provider,
       model: ref.model,
@@ -222,27 +222,10 @@ export class Lyrionix {
   async generate<T = unknown>(request: GenerateRequest<T>): Promise<GenerateResult<T>> {
     const prepared = this.#prepare(request);
     return runGenerate({
-      adapter: prepared.adapter.model(prepared.ref.model),
-      request: prepared.request,
-      tools: prepared.tools,
-      ...(prepared.output === undefined ? {} : { output: prepared.output }),
-      maxSteps: prepared.maxSteps,
-      maxConcurrentToolCalls: prepared.maxConcurrentToolCalls,
-      maxToolCallsPerStep: prepared.maxToolCallsPerStep,
-      toolTimeoutMs: prepared.toolTimeoutMs,
+      ...this.#buildEngineBase(prepared, newId("msg")),
       retry: resolveRetryPolicy(this.#config.retry),
-      requestTimeoutMs: prepared.timeoutMs,
-      totalTimeoutMs: prepared.totalTimeoutMs,
       ...(prepared.signal === undefined ? {} : { signal: prepared.signal }),
-      ...(prepared.fetch === undefined ? {} : { fetch: prepared.fetch }),
-      ...(prepared.headers === undefined ? {} : { headers: prepared.headers }),
-      logger: prepared.logger,
-      requestId: prepared.requestId,
-      messageId: newId("msg"),
       ...(prepared.onToolApproval === undefined ? {} : { onToolApproval: prepared.onToolApproval }),
-      ...(prepared.metadata === undefined ? {} : { metadata: prepared.metadata }),
-      capabilities: prepared.capabilities,
-      warnings: prepared.warnings,
     }) as Promise<GenerateResult<T>>;
   }
 
@@ -255,7 +238,12 @@ export class Lyrionix {
 
     const conversations = this.conversations;
     const retryPolicy = resolveRetryPolicy(this.#config.retry);
-    const prepare = <U>(input: GenerateRequest<U>): PreparedRequest => this.#prepare(input);
+    const prepare = <U>(input: GenerateRequest<U>): PreparedRequest =>
+      this.#prepare(input, { isStream: true });
+    const prepareTurn = (input: StreamRequest<T>, msgId: string) =>
+      this.#prepareConversationTurn(input as ChatRequest<T>, msgId, { isStream: true });
+    const buildBase = (prepared: PreparedRequest, msgId: string, convId?: string) =>
+      this.#buildEngineBase(prepared, msgId, convId);
 
     const factory = async function* (context: {
       signal: AbortSignal;
@@ -263,109 +251,43 @@ export class Lyrionix {
       let prepared: PreparedRequest;
       let placeholder: Message | undefined;
 
-      if (conversationId !== undefined) {
-        try {
-          await conversations.require(conversationId);
-          let history = await conversations.history(conversationId, {
-            includeIncomplete: request.recovery !== "discard",
-          });
-          const last = history[history.length - 1];
-          if (
-            last?.role === "assistant" &&
-            last.status === "incomplete" &&
-            request.recovery === undefined
-          ) {
-            throw new InvalidRequestError({
-              message:
-                "The last assistant message in this conversation is incomplete. Pass `recovery: 'continue'` to keep it as context or `recovery: 'discard'` to exclude it.",
-              details: { conversationId, messageId: last.id },
-            });
-          }
-          if (request.recovery === "discard") {
-            history = history.filter((message) => message.status !== "incomplete");
-          }
-          if (request.message) {
-            const appendedUser = await conversations.appendMessage(conversationId, request.message);
-            history = [...history, appendedUser.message];
-          }
-          prepared = prepare({ ...request, messages: history });
-          const appended = await conversations.appendMessages(conversationId, [
-            {
-              id: messageId,
-              conversationId,
-              seq: 0,
-              role: "assistant",
-              parts: [],
-              status: "incomplete",
-              createdAt: nowIso(),
-            },
-          ]);
-          placeholder = appended.messages[0];
-        } catch (error) {
-          const failure = toLyrionixError(error);
-          yield {
-            type: "stream-start",
-            seq: 0,
-            streamId,
-            messageId,
-            conversationId,
-            provider: ref.provider,
-            model: ref.model,
-          };
-          yield { type: "stream-error", seq: 1, error: failure.toJSON() };
-          yield { type: "stream-end", seq: 2, status: "failed" };
-          return failedResult(ref, messageId, failure);
+      try {
+        if (conversationId !== undefined) {
+          const turn = await prepareTurn(request, messageId);
+          prepared = turn.prepared;
+          placeholder = turn.placeholder;
+        } else {
+          prepared = prepare(request);
         }
-      } else {
-        prepared = prepare(request);
+      } catch (error) {
+        const failure = toLyrionixError(error);
+        yield {
+          type: "stream-start",
+          seq: 0,
+          streamId,
+          messageId,
+          ...(conversationId === undefined ? {} : { conversationId }),
+          provider: ref.provider,
+          model: ref.model,
+        };
+        yield { type: "stream-error", seq: 1, error: failure.toJSON() };
+        yield { type: "stream-end", seq: 2, status: "failed" };
+        return failedResult(ref, messageId, failure, conversationId);
       }
 
       const result = yield* runStream({
-        adapter: prepared.adapter.model(prepared.ref.model),
-        request: prepared.request,
-        tools: prepared.tools,
-        ...(prepared.output === undefined ? {} : { output: prepared.output }),
-        maxSteps: prepared.maxSteps,
-        maxConcurrentToolCalls: prepared.maxConcurrentToolCalls,
-        maxToolCallsPerStep: prepared.maxToolCallsPerStep,
-        toolTimeoutMs: prepared.toolTimeoutMs,
+        ...buildBase(prepared, messageId, conversationId),
         retry: retryPolicy,
-        requestTimeoutMs: prepared.timeoutMs,
-        totalTimeoutMs: prepared.totalTimeoutMs,
         signal: context.signal,
-        ...(prepared.fetch === undefined ? {} : { fetch: prepared.fetch }),
-        ...(prepared.headers === undefined ? {} : { headers: prepared.headers }),
-        logger: prepared.logger,
-        requestId: prepared.requestId,
         streamId,
-        messageId,
-        ...(conversationId === undefined ? {} : { conversationId }),
-        ...(prepared.metadata === undefined ? {} : { metadata: prepared.metadata }),
         gate,
-        capabilities: prepared.capabilities,
-        warnings: prepared.warnings,
       });
 
       if (conversationId === undefined || placeholder === undefined) {
         return result as GenerateResult<T>;
       }
 
-      try {
-        const updated = await conversations.updateMessage(conversationId, placeholder.id, {
-          parts: result.message.parts,
-          status: result.message.status,
-          ...(result.message.providerMetadata === undefined
-            ? {}
-            : { providerMetadata: result.message.providerMetadata }),
-        });
-        return { ...result, message: updated, persisted: true } as GenerateResult<T>;
-      } catch (error) {
-        return {
-          ...result,
-          persisted: false,
-          storageError: toLyrionixError(error),
-        } as GenerateResult<T>;
-      }
+      return persistAssistantOutcome(conversations, conversationId, placeholder.id, result);
     };
 
     return new LyrionixStream<T>({
@@ -380,6 +302,98 @@ export class Lyrionix {
     const conversationId = request.conversationId;
     if (typeof conversationId !== "string" || conversationId.length === 0) {
       throw new InvalidRequestError({ message: "chat() requires a conversationId." });
+    }
+
+    const messageId = newId("msg");
+    const { prepared, placeholder } = await this.#prepareConversationTurn(request, messageId);
+
+    let result: GenerateResult<T>;
+    try {
+      result = (await runGenerate({
+        ...this.#buildEngineBase(prepared, messageId, conversationId),
+        retry: resolveRetryPolicy(this.#config.retry),
+        ...(prepared.signal === undefined ? {} : { signal: prepared.signal }),
+        ...(prepared.onToolApproval === undefined
+          ? {}
+          : { onToolApproval: prepared.onToolApproval }),
+      })) as GenerateResult<T>;
+    } catch (error) {
+      const failure = toLyrionixError(error);
+      if (placeholder) {
+        await this.conversations
+          .updateMessage(conversationId, placeholder.id, {
+            status: failure.code === "CANCELLED" ? "cancelled" : "failed",
+            metadata: { error: { code: failure.code, message: failure.message } },
+          })
+          .catch(() => undefined);
+      }
+      throw failure;
+    }
+
+    if (!placeholder) {
+      return { ...result, persisted: false };
+    }
+
+    return persistAssistantOutcome(this.conversations, conversationId, placeholder.id, result);
+  }
+
+  /** Replace an assistant message with a fresh generation from the same history. */
+  async regenerate<T = unknown>(request: RegenerateRequest<T>): Promise<GenerateResult<T>> {
+    const conversationId = request.conversationId;
+    const target = await this.conversations.getMessage(conversationId, request.messageId);
+    if (!target) {
+      throw new StorageError({
+        code: "STORAGE_NOT_FOUND",
+        message: `Message "${request.messageId}" was not found in conversation "${conversationId}".`,
+      });
+    }
+    if (target.role !== "assistant") {
+      throw new InvalidRequestError({
+        message: "regenerate() expects the id of an assistant message.",
+        details: { messageId: request.messageId, role: target.role },
+      });
+    }
+
+    const history = (await this.conversations.history(conversationId)).filter(
+      (message) => message.id !== target.id,
+    );
+    const { prompt: _prompt, ...rest } = request;
+    const prepared = this.#prepare({ ...rest, messages: history });
+    const replacementId = newId("msg");
+
+    const result = (await runGenerate({
+      ...this.#buildEngineBase(prepared, replacementId, conversationId),
+      retry: resolveRetryPolicy(this.#config.retry),
+      ...(prepared.signal === undefined ? {} : { signal: prepared.signal }),
+      ...(prepared.onToolApproval === undefined ? {} : { onToolApproval: prepared.onToolApproval }),
+    })) as GenerateResult<T>;
+
+    try {
+      await this.conversations.updateMessage(conversationId, target.id, {
+        supersededBy: replacementId,
+      });
+      const appended = await this.conversations.appendMessages(conversationId, [
+        { ...result.message, id: replacementId, conversationId, supersedes: target.id },
+      ]);
+      const stored = appended.messages[0];
+      return stored
+        ? { ...result, message: stored, persisted: true }
+        : { ...result, persisted: false };
+    } catch (error) {
+      return { ...result, persisted: false, storageError: toLyrionixError(error) };
+    }
+  }
+
+  async #prepareConversationTurn<T>(
+    request: ChatRequest<T>,
+    messageId: string,
+    prepareOptions: { isStream?: boolean } = {},
+  ): Promise<{ prepared: PreparedRequest; placeholder: Message | undefined }> {
+    const conversationId = request.conversationId;
+    if (request.message !== undefined && request.prompt !== undefined) {
+      throw new InvalidRequestError({
+        message: "Provide either `message` or `prompt`, not both.",
+      });
     }
 
     await this.conversations.require(conversationId);
@@ -403,13 +417,22 @@ export class Lyrionix {
       history = history.filter((message) => message.status !== "incomplete");
     }
 
-    if (request.message) {
-      const appended = await this.conversations.appendMessage(conversationId, request.message);
-      history = [...history, appended.message];
-    }
+    const userInput: MessageInput | undefined =
+      request.message ??
+      (request.prompt !== undefined ? { role: "user", content: request.prompt } : undefined);
 
-    const prepared = this.#prepare({ ...request, messages: history });
-    const messageId = newId("msg");
+    const { prompt: _prompt, message: _message, ...rest } = request;
+    const pendingHistory = userInput
+      ? [...history, normalizeMessages([userInput], conversationId)[0] as Message]
+      : history;
+
+    // Validate capabilities and schemas before mutating storage.
+    const prepared = this.#prepare({ ...rest, messages: pendingHistory }, prepareOptions);
+
+    if (userInput) {
+      const appendedUser = await this.conversations.appendMessage(conversationId, userInput);
+      prepared.request.messages = [...history, appendedUser.message];
+    }
 
     const placeholder = await this.conversations.appendMessages(conversationId, [
       {
@@ -422,93 +445,11 @@ export class Lyrionix {
         createdAt: nowIso(),
       },
     ]);
-    const stored = placeholder.messages[0];
-
-    let result: GenerateResult<T>;
-    try {
-      result = (await runGenerate({
-        adapter: prepared.adapter.model(prepared.ref.model),
-        request: prepared.request,
-        tools: prepared.tools,
-        ...(prepared.output === undefined ? {} : { output: prepared.output }),
-        maxSteps: prepared.maxSteps,
-        maxConcurrentToolCalls: prepared.maxConcurrentToolCalls,
-        maxToolCallsPerStep: prepared.maxToolCallsPerStep,
-        toolTimeoutMs: prepared.toolTimeoutMs,
-        retry: resolveRetryPolicy(this.#config.retry),
-        requestTimeoutMs: prepared.timeoutMs,
-        totalTimeoutMs: prepared.totalTimeoutMs,
-        ...(prepared.signal === undefined ? {} : { signal: prepared.signal }),
-        ...(prepared.fetch === undefined ? {} : { fetch: prepared.fetch }),
-        ...(prepared.headers === undefined ? {} : { headers: prepared.headers }),
-        logger: prepared.logger,
-        requestId: prepared.requestId,
-        messageId,
-        conversationId,
-        ...(prepared.onToolApproval === undefined
-          ? {}
-          : { onToolApproval: prepared.onToolApproval }),
-        ...(prepared.metadata === undefined ? {} : { metadata: prepared.metadata }),
-        capabilities: prepared.capabilities,
-        warnings: prepared.warnings,
-      })) as GenerateResult<T>;
-    } catch (error) {
-      const failure = toLyrionixError(error);
-      if (stored) {
-        await this.conversations
-          .updateMessage(conversationId, stored.id, {
-            status: "failed",
-            metadata: { error: { code: failure.code, message: failure.message } },
-          })
-          .catch(() => undefined);
-      }
-      throw failure;
-    }
-
-    if (!stored) {
-      return { ...result, persisted: false };
-    }
-
-    try {
-      const updated = await this.conversations.updateMessage(conversationId, stored.id, {
-        parts: result.message.parts,
-        status: result.message.status,
-        ...(result.message.providerMetadata === undefined
-          ? {}
-          : { providerMetadata: result.message.providerMetadata }),
-      });
-      return { ...result, message: updated, persisted: true };
-    } catch (error) {
-      return { ...result, persisted: false, storageError: toLyrionixError(error) };
-    }
+    return { prepared, placeholder: placeholder.messages[0] };
   }
 
-  /** Replace an assistant message with a fresh generation from the same history. */
-  async regenerate<T = unknown>(request: RegenerateRequest<T>): Promise<GenerateResult<T>> {
-    const conversationId = request.conversationId;
-    const target = await this.conversations.getMessage(conversationId, request.messageId);
-    if (!target) {
-      throw new StorageError({
-        code: "STORAGE_NOT_FOUND",
-        message: `Message "${request.messageId}" was not found in conversation "${conversationId}".`,
-      });
-    }
-    if (target.role !== "assistant") {
-      throw new InvalidRequestError({
-        message: "regenerate() expects the id of an assistant message.",
-        details: { messageId: request.messageId, role: target.role },
-      });
-    }
-
-    const replacementId = newId("msg");
-    await this.conversations.updateMessage(conversationId, target.id, {
-      supersededBy: replacementId,
-    });
-
-    const history = await this.conversations.history(conversationId);
-    const prepared = this.#prepare({ ...request, messages: history });
-
-    const result = (await runGenerate({
+  #buildEngineBase(prepared: PreparedRequest, messageId: string, conversationId?: string) {
+    return {
       adapter: prepared.adapter.model(prepared.ref.model),
       request: prepared.request,
       tools: prepared.tools,
@@ -517,28 +458,18 @@ export class Lyrionix {
       maxConcurrentToolCalls: prepared.maxConcurrentToolCalls,
       maxToolCallsPerStep: prepared.maxToolCallsPerStep,
       toolTimeoutMs: prepared.toolTimeoutMs,
-      retry: resolveRetryPolicy(this.#config.retry),
       requestTimeoutMs: prepared.timeoutMs,
       totalTimeoutMs: prepared.totalTimeoutMs,
-      ...(prepared.signal === undefined ? {} : { signal: prepared.signal }),
       ...(prepared.fetch === undefined ? {} : { fetch: prepared.fetch }),
       ...(prepared.headers === undefined ? {} : { headers: prepared.headers }),
       logger: prepared.logger,
       requestId: prepared.requestId,
-      messageId: replacementId,
-      conversationId,
-      ...(prepared.onToolApproval === undefined ? {} : { onToolApproval: prepared.onToolApproval }),
+      messageId,
+      ...(conversationId === undefined ? {} : { conversationId }),
       ...(prepared.metadata === undefined ? {} : { metadata: prepared.metadata }),
       capabilities: prepared.capabilities,
-    })) as GenerateResult<T>;
-
-    const appended = await this.conversations.appendMessages(conversationId, [
-      { ...result.message, id: replacementId, conversationId },
-    ]);
-    const stored = appended.messages[0];
-    return stored
-      ? { ...result, message: stored, persisted: true }
-      : { ...result, persisted: false };
+      warnings: prepared.warnings,
+    };
   }
 
   #resolveRef(selector: ModelSelector | undefined): ModelRef {
@@ -567,7 +498,10 @@ export class Lyrionix {
     return ref;
   }
 
-  #prepare<T>(request: GenerateRequest<T> | StreamRequest<T>): PreparedRequest {
+  #prepare<T>(
+    request: GenerateRequest<T> | StreamRequest<T>,
+    options: { isStream?: boolean } = {},
+  ): PreparedRequest {
     const ref = this.#resolveRef(request.model);
     const adapter = this.#providers.get(ref.provider) as ProviderAdapter;
     const capabilities = this.capabilities(ref).capabilities;
@@ -588,29 +522,34 @@ export class Lyrionix {
       request.messages ?? [{ role: "user", content: request.prompt ?? "" }],
     );
 
+    const warnings: ConversionWarning[] = [];
+    const pushWarning = (warning: ConversionWarning | undefined): void => {
+      if (!warning) return;
+      warnings.push(warning);
+      logger.warn?.({ level: "warn", message: warning.message, provider: ref.provider });
+    };
+
+    if (options.isStream) {
+      pushWarning(this.#capabilities.assertFeature(ref, "streaming", capabilities));
+    }
+
     const tools = request.tools ?? [];
     if (tools.length > 0) {
-      const warning = this.#capabilities.assertFeature(ref, "tools", capabilities);
-      if (warning)
-        logger.warn?.({ level: "warn", message: warning.message, provider: ref.provider });
+      pushWarning(this.#capabilities.assertFeature(ref, "tools", capabilities));
     }
 
     const wireTools = tools.map((tool) => toWireTool(tool, ref.provider));
 
     let output: OutputRequest | undefined;
     let outputWire: ModelRequest["output"];
-    const warnings: ConversionWarning[] = [];
     if (request.output) {
-      const warning = this.#capabilities.assertFeature(ref, "structuredOutput", capabilities);
-      if (warning) {
-        warnings.push(warning);
-        logger.warn?.({ level: "warn", message: warning.message, provider: ref.provider });
-      }
+      const outputWarning = this.#capabilities.assertFeature(ref, "structuredOutput", capabilities);
       output = request.output;
       const resolved = resolveOutputMode(capabilities, request.output.mode, ref.provider);
-      for (const item of resolved.warnings) {
-        warnings.push(item);
-        logger.warn?.({ level: "warn", message: item.message, provider: ref.provider });
+      if (outputWarning && resolved.mode !== "prompt") {
+        pushWarning(outputWarning);
+      } else {
+        for (const item of resolved.warnings) pushWarning(item);
       }
       outputWire = {
         mode: resolved.mode,
@@ -636,6 +575,12 @@ export class Lyrionix {
         : { providerOptions: request.providerOptions }),
     };
 
+    const mergedHeaders =
+      this.#config.headers || request.headers
+        ? { ...this.#config.headers, ...request.headers }
+        : undefined;
+    const mergedFetch = request.fetch ?? this.#config.fetch;
+
     return {
       adapter,
       ref,
@@ -645,12 +590,8 @@ export class Lyrionix {
       ...(output === undefined ? {} : { output }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
       logger,
-      ...((request.fetch ?? this.#config.fetch) === undefined
-        ? {}
-        : { fetch: (request.fetch ?? this.#config.fetch) as typeof fetch }),
-      ...((request.headers ?? this.#config.headers) === undefined
-        ? {}
-        : { headers: (request.headers ?? this.#config.headers) as Record<string, string> }),
+      ...(mergedFetch === undefined ? {} : { fetch: mergedFetch }),
+      ...(mergedHeaders === undefined ? {} : { headers: mergedHeaders }),
       timeoutMs: request.timeoutMs ?? this.#config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       totalTimeoutMs: this.#config.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS,
       maxSteps: request.maxSteps ?? this.#config.maxSteps ?? DEFAULT_MAX_STEPS,
@@ -671,17 +612,42 @@ export class Lyrionix {
   }
 }
 
+async function persistAssistantOutcome<T>(
+  conversations: ConversationService,
+  conversationId: string,
+  messageId: string,
+  result: GenerateResult<unknown>,
+): Promise<GenerateResult<T>> {
+  try {
+    const updated = await conversations.updateMessage(conversationId, messageId, {
+      parts: result.message.parts,
+      status: result.message.status,
+      ...(result.message.providerMetadata === undefined
+        ? {}
+        : { providerMetadata: result.message.providerMetadata }),
+    });
+    return { ...result, message: updated, persisted: true } as GenerateResult<T>;
+  } catch (error) {
+    return {
+      ...result,
+      persisted: false,
+      storageError: toLyrionixError(error),
+    } as GenerateResult<T>;
+  }
+}
+
 function failedResult<T>(
   ref: ModelRef,
   messageId: string,
   error: LyrionixError,
+  conversationId?: string,
 ): GenerateResult<T> {
   const requestId = newId("req");
   return {
     text: "",
     message: {
       id: messageId,
-      conversationId: "",
+      conversationId: conversationId ?? "",
       seq: 0,
       role: "assistant",
       parts: [],
