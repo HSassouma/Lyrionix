@@ -1,17 +1,26 @@
 import { InvalidRequestError } from "../../errors/index.js";
-import { normalizeHttpError, normalizeStreamError } from "../../errors/normalize.js";
+import {
+  normalizeHttpError,
+  normalizeStreamError,
+  normalizeStreamErrorPayload,
+} from "../../errors/normalize.js";
 import { httpRequest, joinUrl, safeJsonParse } from "../../kit/http.js";
 import { openSseResponse, parseSse } from "../../kit/sse.js";
 import {
+  applyProviderOptions,
   assertBrowserCredentialPolicy,
+  callTransportOptions,
   jsonSchemaName,
   outputPrompt,
+  parseToolArguments,
   resolveAuthHeaders,
   resolveBaseURL,
+  resolveInstructions,
+  stringifyJson,
   type CredentialConfig,
 } from "../../kit/provider.js";
 import { noopLogger } from "../../logging.js";
-import { messageText, partsOfType, systemText } from "../../model/parts.js";
+import { messageText, partsOfType } from "../../model/parts.js";
 import {
   emptyUsage,
   type ContentPart,
@@ -92,6 +101,7 @@ interface OpenAIUsage {
 interface OpenAIChoice {
   message?: {
     content?: string | null;
+    reasoning_content?: string | null;
     tool_calls?: Array<{
       id?: string;
       function?: { name?: string; arguments?: string };
@@ -142,12 +152,7 @@ class OpenAIChatModel implements LanguageModel {
     this.modelId = modelId;
     this.#baseURL = baseURL;
     this.#options = options;
-    this.capabilities = OPENAI_CAPABILITIES[modelId] ?? {
-      ...unknownCapabilities(),
-      streaming: true,
-      tools: true,
-      structuredOutput: "unknown",
-    };
+    this.capabilities = OPENAI_CAPABILITIES[modelId] ?? unknownCapabilities();
   }
 
   async #headers(requestHeaders?: Record<string, string>): Promise<Record<string, string>> {
@@ -227,13 +232,7 @@ class OpenAIChatModel implements LanguageModel {
       }
     }
 
-    const providerOptions = request.providerOptions?.[PROVIDER];
-    if (isRecord(providerOptions)) {
-      for (const [key, value] of Object.entries(providerOptions)) {
-        if (key in body) continue;
-        (body as unknown as Record<string, unknown>)[key] = value;
-      }
-    }
+    applyProviderOptions(body, request.providerOptions, PROVIDER);
 
     return { body, warnings };
   }
@@ -244,14 +243,7 @@ class OpenAIChatModel implements LanguageModel {
     const response = await httpRequest(
       url,
       { method: "POST", headers: await this.#headers(options.headers), body: JSON.stringify(body) },
-      {
-        provider: PROVIDER,
-        model: this.modelId,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-        ...(options.fetch === undefined && this.#options.fetch === undefined
-          ? {}
-          : { fetch: options.fetch ?? this.#options.fetch }),
-      },
+      callTransportOptions(PROVIDER, this.modelId, options, this.#options.fetch),
     );
 
     const json = response.json() as OpenAIResponse;
@@ -266,6 +258,10 @@ class OpenAIChatModel implements LanguageModel {
     }
 
     const content: ContentPart[] = [];
+    const reasoning = choice.message?.reasoning_content;
+    if (typeof reasoning === "string" && reasoning.length > 0) {
+      content.push({ type: "reasoning", text: reasoning });
+    }
     const text = choice.message?.content;
     if (typeof text === "string" && text.length > 0) content.push({ type: "text", text });
 
@@ -275,7 +271,7 @@ class OpenAIChatModel implements LanguageModel {
         type: "tool-call",
         toolCallId: call.id ?? `call_${content.length}`,
         toolName: call.function?.name ?? "unknown",
-        input: parseArguments(raw),
+        input: parseToolArguments(raw),
         inputRaw: raw,
       });
     }
@@ -307,18 +303,28 @@ class OpenAIChatModel implements LanguageModel {
       url,
       headers: await this.#headers(options.headers),
       body: JSON.stringify(body),
-      provider: PROVIDER,
-      model: this.modelId,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      ...(options.fetch === undefined && this.#options.fetch === undefined
-        ? {}
-        : { fetch: options.fetch ?? this.#options.fetch }),
+      ...callTransportOptions(PROVIDER, this.modelId, options, this.#options.fetch),
     });
 
     return {
       parts: toStreamParts(response, this.modelId, options.signal, warnings),
     };
   }
+}
+
+interface OpenToolCall {
+  index: number;
+  id: string;
+  name: string;
+  args: string;
+  started: boolean;
+}
+
+function assembleFragment(current: string, incoming: string): string {
+  if (current.length === 0) return incoming;
+  if (incoming === current) return current;
+  if (incoming.startsWith(current)) return incoming;
+  return current + incoming;
 }
 
 async function* toStreamParts(
@@ -330,7 +336,10 @@ async function* toStreamParts(
   const textIndex = 0;
   const reasoningIndex = 1;
   const toolBase = 2;
-  const openCalls = new Map<number, { id: string; name: string; args: string }>();
+  // OpenAI streams a tool call across chunks: the name and id may arrive in
+  // pieces (or a later chunk than the first), so both are assembled before
+  // emitting `tool-call-start`.
+  const openCalls = new Map<number, OpenToolCall>();
   let usage: Usage = emptyUsage();
   let finish: FinishReason = "unknown";
   let providerMetadata: ProviderMetadata | undefined;
@@ -347,6 +356,7 @@ async function* toStreamParts(
         | {
             id?: string;
             model?: string;
+            error?: { message?: unknown; type?: unknown; code?: unknown; status?: unknown };
             choices?: Array<{
               delta?: {
                 content?: string | null;
@@ -370,6 +380,9 @@ async function* toStreamParts(
           provider: PROVIDER,
         });
         continue;
+      }
+      if (chunk.error) {
+        throw normalizeStreamErrorPayload(chunk.error, PROVIDER, model);
       }
 
       if (chunk.id !== undefined || chunk.system_fingerprint !== undefined) {
@@ -404,25 +417,35 @@ async function* toStreamParts(
         const index = toolDelta.index ?? 0;
         let open = openCalls.get(index);
         if (!open) {
-          open = {
-            id: toolDelta.id ?? `call_${index}`,
-            name: toolDelta.function?.name ?? "unknown",
-            args: "",
-          };
+          open = { index, id: "", name: "", args: "", started: false };
           openCalls.set(index, open);
-          yield {
-            type: "tool-call-start",
-            toolCallId: open.id,
-            toolName: open.name,
-            partIndex: toolBase + index,
-          };
-        } else if (toolDelta.function?.name && open.name === "unknown") {
-          open.name = toolDelta.function.name;
         }
+
+        if (!open.started) {
+          if (typeof toolDelta.id === "string" && toolDelta.id.length > 0) {
+            open.id = assembleFragment(open.id, toolDelta.id);
+          }
+          if (typeof toolDelta.function?.name === "string" && toolDelta.function.name.length > 0) {
+            open.name = assembleFragment(open.name, toolDelta.function.name);
+          }
+        }
+
         const deltaText = toolDelta.function?.arguments;
         if (typeof deltaText === "string" && deltaText.length > 0) {
           open.args += deltaText;
-          yield { type: "tool-call-delta", toolCallId: open.id, argumentsDelta: deltaText };
+          if (!open.started && open.name.length > 0) {
+            open.started = true;
+            open.id = open.id || `call_${index}`;
+            yield {
+              type: "tool-call-start",
+              toolCallId: open.id,
+              toolName: open.name,
+              partIndex: toolBase + index,
+            };
+            yield { type: "tool-call-delta", toolCallId: open.id, argumentsDelta: open.args };
+          } else if (open.started) {
+            yield { type: "tool-call-delta", toolCallId: open.id, argumentsDelta: deltaText };
+          }
         }
       }
 
@@ -435,7 +458,23 @@ async function* toStreamParts(
     throw normalizeStreamError(error, PROVIDER, model);
   }
 
+  if (signal?.aborted) return;
+
   for (const call of openCalls.values()) {
+    if (!call.started) {
+      call.started = true;
+      call.id = call.id || `call_${call.index}`;
+      call.name = call.name || "unknown";
+      yield {
+        type: "tool-call-start",
+        toolCallId: call.id,
+        toolName: call.name,
+        partIndex: toolBase + call.index,
+      };
+      if (call.args.length > 0) {
+        yield { type: "tool-call-delta", toolCallId: call.id, argumentsDelta: call.args };
+      }
+    }
     yield { type: "tool-call-end", toolCallId: call.id, inputRaw: call.args };
   }
 
@@ -455,8 +494,8 @@ function convertMessages(request: ModelRequest): {
   const messages: OpenAIMessage[] = [];
   const warnings: ConversionWarning[] = [];
 
-  const instructions = request.instructions?.join("\n\n") ?? systemText(request.messages);
-  if (instructions && instructions.length > 0) {
+  const instructions = resolveInstructions(request);
+  if (instructions) {
     messages.push({ role: "system", content: instructions });
   }
 
@@ -474,7 +513,7 @@ function convertMessage(message: Message, warnings: ConversionWarning[]): OpenAI
     return results.map((result) => ({
       role: "tool" as const,
       tool_call_id: result.toolCallId,
-      content: stringify(result.output),
+      content: stringifyJson(result.output),
     }));
   }
 
@@ -503,7 +542,7 @@ function convertMessage(message: Message, warnings: ConversionWarning[]): OpenAI
                 type: "function" as const,
                 function: {
                   name: call.toolName,
-                  arguments: call.inputRaw ?? stringify(call.input),
+                  arguments: call.inputRaw ?? stringifyJson(call.input),
                 },
               })),
             }),
@@ -597,26 +636,4 @@ function mapUsage(usage: OpenAIUsage | undefined): Usage {
   const reasoning = usage.completion_tokens_details?.reasoning_tokens;
   if (typeof reasoning === "number") out.reasoningTokens = reasoning;
   return out;
-}
-
-function parseArguments(raw: string): unknown {
-  if (raw.trim().length === 0) return {};
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch {
-    return { __unparsed: raw };
-  }
-}
-
-function stringify(value: unknown): string {
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value) ?? "null";
-  } catch {
-    return String(value);
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

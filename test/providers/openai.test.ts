@@ -316,4 +316,166 @@ describe("OpenAI adapter", () => {
       code: "INVALID_REQUEST",
     });
   });
+
+  it("assembles fragmented tool names, late/fragmented ids, repeated ids, and parallel calls", async () => {
+    const { ai } = client([
+      sseResponse([
+        sseEvent({
+          choices: [
+            {
+              delta: {
+                tool_calls: [{ index: 0, function: { name: "get_" } }],
+              },
+            },
+          ],
+        }),
+        sseEvent({
+          choices: [
+            {
+              delta: {
+                tool_calls: [{ index: 0, id: "call_a", function: { name: "weather" } }],
+              },
+            },
+          ],
+        }),
+        sseEvent({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_a",
+                    function: { name: "get_weather", arguments: '{"city":' },
+                  },
+                  { index: 1, id: "call_", function: { name: "get_time" } },
+                ],
+              },
+            },
+          ],
+        }),
+        sseEvent({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  { index: 0, function: { arguments: '"Paris"}' } },
+                  { index: 1, id: "b", function: { arguments: '{"tz":' } },
+                ],
+              },
+            },
+          ],
+        }),
+        sseEvent({
+          choices: [
+            {
+              delta: {
+                tool_calls: [{ index: 1, function: { arguments: '"UTC"}' } }],
+              },
+            },
+          ],
+        }),
+        sseEvent({ choices: [{ delta: {}, finish_reason: "tool_calls" }] }),
+        "data: [DONE]\n\n",
+      ]),
+    ]);
+
+    const events = [];
+    for await (const event of ai.stream({ model: "openai/gpt-4.1", prompt: "hi" })) {
+      events.push(event);
+    }
+
+    const starts = events.filter((event) => event.type === "tool-call-start");
+    expect(starts).toHaveLength(2);
+    expect(starts[0]).toMatchObject({ toolCallId: "call_a", toolName: "get_weather" });
+    expect(starts[1]).toMatchObject({ toolCallId: "call_b", toolName: "get_time" });
+
+    const ends = events.filter((event) => event.type === "tool-call-end");
+    expect(ends).toHaveLength(2);
+    expect(ends[0]).toMatchObject({ toolCallId: "call_a", input: { city: "Paris" } });
+    expect(ends[1]).toMatchObject({ toolCallId: "call_b", input: { tz: "UTC" } });
+  });
+
+  it("handles zero-argument streamed tool calls and in-stream SSE errors", async () => {
+    const { ai: zeroArgAi } = client([
+      sseResponse([
+        sseEvent({
+          choices: [
+            { delta: { tool_calls: [{ index: 0, id: "call_0", function: { name: "ping" } }] } },
+          ],
+        }),
+        sseEvent({ choices: [{ delta: {}, finish_reason: "tool_calls" }] }),
+        "data: [DONE]\n\n",
+      ]),
+    ]);
+
+    const zeroResult = await zeroArgAi.stream({ model: "openai/gpt-4.1", prompt: "ping" }).result();
+    expect(zeroResult.message.parts).toEqual([
+      { type: "tool-call", toolCallId: "call_0", toolName: "ping", input: {}, inputRaw: "" },
+    ]);
+
+    const { ai: errorAi } = client([
+      sseResponse([
+        sseEvent({ choices: [{ delta: { content: "partial" } }] }),
+        sseEvent({ error: { message: "Rate limit exceeded", code: 429 } }),
+      ]),
+    ]);
+
+    const errResult = await errorAi.stream({ model: "openai/gpt-4.1", prompt: "hi" }).result();
+    expect(errResult.error?.code).toBe("RATE_LIMITED");
+    expect(errResult.text).toBe("partial");
+  });
+
+  it("reports unknown capabilities and non-enforced output for OpenAI-compatible models", async () => {
+    const transport = fakeFetch([
+      jsonResponse({
+        ...textBody,
+        model: "meta-llama/llama-3.3-70b-instruct",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: '{"ok":true}' },
+            finish_reason: "stop",
+          },
+        ],
+      }),
+    ]);
+    const ai = new Lyrionix({
+      providers: {
+        openai: openai({
+          apiKey: "sk-compat",
+          baseURL: "https://openrouter.ai/api/v1",
+          headers: { "http-referer": "https://example.com" },
+          fetch: transport.fetch,
+        }),
+      },
+      headers: { "x-app": "lyrionix-test" },
+      retry: false,
+    });
+
+    const caps = ai.capabilities("openai/meta-llama/llama-3.3-70b-instruct");
+    expect(caps.provenance.source).toBe("default");
+    expect(caps.capabilities.tools).toBe("unknown");
+    expect(caps.capabilities.streaming).toBe("unknown");
+    expect(caps.capabilities.structuredOutput).toBe("unknown");
+
+    const result = await ai.generate({
+      model: "openai/meta-llama/llama-3.3-70b-instruct",
+      prompt: "hi",
+      headers: { "x-title": "Demo" },
+      output: {
+        schema: { "~standard": { version: 1, vendor: "t", validate: (v) => ({ value: v }) } },
+        jsonSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+      },
+    });
+
+    expect(transport.calls[0]?.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(transport.calls[0]?.init.headers).toMatchObject({
+      "http-referer": "https://example.com",
+      "x-app": "lyrionix-test",
+      "x-title": "Demo",
+    });
+    expect(result.providerEnforcedOutput).toBe(false);
+    expect(result.warnings.filter((w) => w.code === "STRUCTURED_OUTPUT_EMULATED")).toHaveLength(1);
+  });
 });
