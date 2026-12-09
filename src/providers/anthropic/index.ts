@@ -1,17 +1,21 @@
 import { InvalidRequestError } from "../../errors/index.js";
-import { normalizeStreamError } from "../../errors/normalize.js";
+import { normalizeStreamError, normalizeStreamErrorPayload } from "../../errors/normalize.js";
 import { httpRequest, joinUrl, safeJsonParse } from "../../kit/http.js";
 import { openSseResponse, parseSse } from "../../kit/sse.js";
 import {
+  applyProviderOptions,
   assertBrowserCredentialPolicy,
+  callTransportOptions,
   isBrowserLike,
   outputPrompt,
   resolveAuthHeaders,
   resolveBaseURL,
+  resolveInstructions,
+  stringifyJson,
   type CredentialConfig,
 } from "../../kit/provider.js";
 import { noopLogger } from "../../logging.js";
-import { partsOfType, systemText } from "../../model/parts.js";
+import { partsOfType } from "../../model/parts.js";
 import {
   emptyUsage,
   unknownCapabilities,
@@ -85,7 +89,15 @@ interface AnthropicResponse {
   id?: string;
   model?: string;
   type?: string;
-  content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }>;
+  content?: Array<{
+    type: string;
+    text?: string;
+    thinking?: string;
+    signature?: string;
+    id?: string;
+    name?: string;
+    input?: unknown;
+  }>;
   stop_reason?: string | null;
   usage?: AnthropicUsage;
 }
@@ -123,12 +135,7 @@ class AnthropicMessagesModel implements LanguageModel {
     this.modelId = modelId;
     this.#baseURL = baseURL;
     this.#options = options;
-    this.capabilities = ANTHROPIC_CAPABILITIES[modelId] ?? {
-      ...unknownCapabilities(),
-      streaming: true,
-      tools: true,
-      structuredOutput: "prompt",
-    };
+    this.capabilities = ANTHROPIC_CAPABILITIES[modelId] ?? unknownCapabilities();
   }
 
   async #headers(requestHeaders?: Record<string, string>): Promise<Record<string, string>> {
@@ -158,8 +165,8 @@ class AnthropicMessagesModel implements LanguageModel {
       messages,
     };
 
-    const system = request.instructions?.join("\n\n") ?? systemText(request.messages);
-    if (system && system.length > 0) body.system = system;
+    const system = resolveInstructions(request);
+    if (system) body.system = system;
 
     if (stream) body.stream = true;
     if (params.temperature !== undefined) body.temperature = params.temperature;
@@ -205,13 +212,7 @@ class AnthropicMessagesModel implements LanguageModel {
       }
     }
 
-    const providerOptions = request.providerOptions?.[PROVIDER];
-    if (isRecord(providerOptions)) {
-      for (const [key, value] of Object.entries(providerOptions)) {
-        if (key in body) continue;
-        (body as unknown as Record<string, unknown>)[key] = value;
-      }
-    }
+    applyProviderOptions(body, request.providerOptions, PROVIDER);
 
     return { body, warnings };
   }
@@ -221,14 +222,7 @@ class AnthropicMessagesModel implements LanguageModel {
     const response = await httpRequest(
       joinUrl(this.#baseURL, "messages"),
       { method: "POST", headers: await this.#headers(options.headers), body: JSON.stringify(body) },
-      {
-        provider: PROVIDER,
-        model: this.modelId,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-        ...(options.fetch === undefined && this.#options.fetch === undefined
-          ? {}
-          : { fetch: options.fetch ?? this.#options.fetch }),
-      },
+      callTransportOptions(PROVIDER, this.modelId, options, this.#options.fetch),
     );
 
     const json = response.json() as AnthropicResponse;
@@ -237,6 +231,16 @@ class AnthropicMessagesModel implements LanguageModel {
     for (const block of json.content ?? []) {
       if (block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
         content.push({ type: "text", text: block.text });
+      } else if (
+        block.type === "thinking" &&
+        typeof block.thinking === "string" &&
+        block.thinking.length > 0
+      ) {
+        content.push({
+          type: "reasoning",
+          text: block.thinking,
+          ...(typeof block.signature === "string" ? { signature: block.signature } : {}),
+        });
       } else if (block.type === "tool_use") {
         content.push({
           type: "tool-call",
@@ -278,12 +282,7 @@ class AnthropicMessagesModel implements LanguageModel {
       url: joinUrl(this.#baseURL, "messages"),
       headers: await this.#headers(options.headers),
       body: JSON.stringify(body),
-      provider: PROVIDER,
-      model: this.modelId,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      ...(options.fetch === undefined && this.#options.fetch === undefined
-        ? {}
-        : { fetch: options.fetch ?? this.#options.fetch }),
+      ...callTransportOptions(PROVIDER, this.modelId, options, this.#options.fetch),
     });
 
     return { parts: toStreamParts(response, this.modelId, options.signal, warnings) };
@@ -318,6 +317,7 @@ async function* toStreamParts(
               text?: string;
               partial_json?: string;
               thinking?: string;
+              signature?: string;
               stop_reason?: string | null;
             };
             usage?: AnthropicUsage;
@@ -364,6 +364,13 @@ async function* toStreamParts(
             yield { type: "text-delta", delta: delta.text, partIndex: index };
           } else if (delta?.type === "thinking_delta" && typeof delta.thinking === "string") {
             yield { type: "reasoning-delta", delta: delta.thinking, partIndex: index };
+          } else if (delta?.type === "signature_delta" && typeof delta.signature === "string") {
+            yield {
+              type: "reasoning-delta",
+              delta: "",
+              partIndex: index,
+              signature: delta.signature,
+            };
           } else if (delta?.type === "input_json_delta" && typeof delta.partial_json === "string") {
             const call = openCalls.get(index);
             if (call) {
@@ -405,11 +412,7 @@ async function* toStreamParts(
           break;
         }
         case "error": {
-          throw normalizeStreamError(
-            new Error(payload.error?.message ?? "Anthropic stream error"),
-            PROVIDER,
-            model,
-          );
+          throw normalizeStreamErrorPayload(payload.error ?? {}, PROVIDER, model);
         }
         default:
           break;
@@ -418,6 +421,8 @@ async function* toStreamParts(
   } catch (error) {
     throw normalizeStreamError(error, PROVIDER, model);
   }
+
+  if (signal?.aborted) return;
 
   for (const call of openCalls.values()) {
     yield { type: "tool-call-end", toolCallId: call.id, inputRaw: call.args };
@@ -464,7 +469,7 @@ function convertMessage(message: Message, warnings: ConversionWarning[]): Anthro
         content: results.map((result) => ({
           type: "tool_result" as const,
           tool_use_id: result.toolCallId,
-          content: stringify(result.output),
+          content: stringifyJson(result.output),
           ...(result.isError ? { is_error: true } : {}),
         })),
       },
@@ -564,17 +569,4 @@ function mapUsage(usage: AnthropicUsage | undefined): Usage {
     out.cachedInputTokens = usage.cache_read_input_tokens;
   }
   return out;
-}
-
-function stringify(value: unknown): string {
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value) ?? "null";
-  } catch {
-    return String(value);
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

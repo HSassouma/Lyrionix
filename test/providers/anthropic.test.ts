@@ -258,4 +258,52 @@ describe("Anthropic adapter", () => {
     const end = events.find((event) => event.type === "tool-call-end");
     expect(end).toMatchObject({ toolCallId: "toolu_9", input: { city: "Paris" } });
   });
+
+  it("normalizes in-stream error events and captures thinking signatures", async () => {
+    const { ai: errAi } = client([
+      sseResponse([
+        sseEvent({ type: "message_start", message: { id: "msg_err" } }),
+        sseEvent({
+          type: "error",
+          error: { type: "overloaded_error", message: "Overloaded" },
+        }),
+      ]),
+    ]);
+
+    const errResult = await errAi
+      .stream({ model: "anthropic/claude-sonnet-4-5", prompt: "hi" })
+      .result();
+    expect(errResult.error?.code).toBe("PROVIDER_OVERLOADED");
+
+    const { ai: thinkAi } = client([
+      sseResponse([
+        sseEvent({ type: "message_start", message: { id: "msg_think" } }),
+        sseEvent({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "thinking_delta", thinking: "Step 1." },
+        }),
+        sseEvent({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "signature_delta", signature: "sig_abc" },
+        }),
+        sseEvent({
+          type: "content_block_delta",
+          index: 1,
+          delta: { type: "text_delta", text: "Answer" },
+        }),
+        sseEvent({ type: "message_delta", delta: { stop_reason: "end_turn" } }),
+      ]),
+    ]);
+
+    const thinkResult = await thinkAi
+      .stream({ model: "anthropic/claude-sonnet-4-5", prompt: "hi" })
+      .result();
+    expect(thinkResult.text).toBe("Answer");
+    expect(thinkResult.message.parts).toEqual([
+      { type: "reasoning", text: "Step 1.", signature: "sig_abc" },
+      { type: "text", text: "Answer" },
+    ]);
+  });
 });
