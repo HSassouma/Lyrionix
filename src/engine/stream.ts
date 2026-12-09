@@ -1,7 +1,8 @@
 import { toLyrionixError, type LyrionixError } from "../errors/index.js";
-import { cancelledError, timeoutError } from "../kit/abort.js";
+import { cancelledError, raceSignal, timeoutError, withTimeout } from "../kit/abort.js";
+import { parseToolArguments } from "../kit/provider.js";
 import { emitLog, type Logger } from "../logging.js";
-import { nowIso } from "../model/parts.js";
+import { messageText, nowIso } from "../model/parts.js";
 import type {
   ContentPart,
   ConversionWarning,
@@ -12,7 +13,11 @@ import type {
   ToolCallPart,
   Usage,
 } from "../model/types.js";
-import { validateStructuredOutput, type OutputRequest } from "../output.js";
+import {
+  isProviderEnforcedOutput,
+  validateStructuredOutput,
+  type OutputRequest,
+} from "../output.js";
 import type {
   LanguageModel,
   ModelRequest,
@@ -22,7 +27,6 @@ import type {
 import type { ToolDefinition, ToolExecutionRecord } from "../tools/types.js";
 import type { StreamEvent, StreamStatus } from "../stream/events.js";
 import type { ApprovalGate } from "../stream/gate.js";
-import { withTimeout } from "../kit/abort.js";
 import { runToolCalls } from "./shared.js";
 import { runWithRetry, type RetryPolicy } from "./retry.js";
 import { sumUsage } from "./usage.js";
@@ -60,6 +64,7 @@ interface ToolCallAccumulator {
   toolName: string;
   partIndex: number;
   argumentsJson: string;
+  completed: boolean;
   inputRaw?: string;
   input?: unknown;
 }
@@ -120,9 +125,10 @@ export async function* runStream(
       let stepUsage: Usage = { source: "unavailable" };
       let stepMeta: ProviderMetadata | undefined;
       let stepWarnings: ConversionWarning[] = [];
+      let stepCompleted = false;
 
       try {
-        const parts = await openStream(options, stepRequest, timeout.signal);
+        const parts = await openStream(options, stepRequest, timeout.signal, remaining);
 
         for await (const part of parts) {
           if (options.signal.aborted) throw cancelledError(provider, model);
@@ -159,6 +165,7 @@ export async function* runStream(
                 toolName: part.toolName,
                 partIndex: part.partIndex,
                 argumentsJson: "",
+                completed: false,
               });
               yield {
                 type: "tool-call-start",
@@ -188,6 +195,7 @@ export async function* runStream(
                 part.inputRaw.length > 0 ? part.inputRaw : (call?.argumentsJson ?? "");
               const input = parseToolArguments(inputRaw);
               if (call) {
+                call.completed = true;
                 call.inputRaw = inputRaw;
                 call.input = input;
               }
@@ -212,11 +220,37 @@ export async function* runStream(
             }
           }
         }
+        if (options.signal.aborted) throw cancelledError(provider, model);
+        if (timeout.timedOut()) throw timeoutError(remaining, provider, model);
+        stepCompleted = true;
       } finally {
         timeout.dispose();
+        if (!stepCompleted) {
+          // Keep what the consumer already saw. Tool calls are excluded: a
+          // partially-received call has incomplete arguments and would be
+          // unsafe to replay in a later turn.
+          allParts.push(
+            ...buildStepContent(
+              textParts,
+              reasoningParts,
+              reasoningSignatures,
+              new Map<string, ToolCallAccumulator>(),
+            ),
+          );
+        }
       }
 
-      if (options.signal.aborted) throw cancelledError(provider, model);
+      const incompleteCalls = [...calls.values()].filter((call) => !call.completed);
+      if (incompleteCalls.length > 0) {
+        stepWarnings = [
+          ...stepWarnings,
+          {
+            code: "PART_UNKNOWN",
+            message: `Discarded ${incompleteCalls.length} incomplete tool call(s) that did not finish streaming.`,
+            provider,
+          },
+        ];
+      }
 
       const content = buildStepContent(textParts, reasoningParts, reasoningSignatures, calls);
       allParts.push(...content);
@@ -334,14 +368,15 @@ export async function* runStream(
 
   if (!failure && options.output) {
     try {
-      const text = allParts
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join("");
+      const text = messageText(allParts);
       const validated = await validateStructuredOutput(options.output, text, {
         provider,
         model,
-        providerEnforced: options.capabilities.structuredOutput === "native",
+        providerEnforced: isProviderEnforcedOutput(
+          options.request.output,
+          options.capabilities,
+          warnings,
+        ),
       });
       output = validated.value;
       providerEnforcedOutput = validated.providerEnforced;
@@ -387,10 +422,7 @@ export async function* runStream(
   };
 
   return {
-    text: allParts
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join(""),
+    text: messageText(allParts),
     message,
     ...(options.output === undefined ? {} : { output }),
     finishReason: failure ? "error" : finishReason,
@@ -419,26 +451,51 @@ async function openStream(
   options: RunStreamOptions,
   request: ModelRequest,
   signal: AbortSignal,
+  totalTimeoutMs: number,
 ): Promise<AsyncIterable<ModelStreamPart>> {
+  const provider = options.adapter.providerId;
+  const model = options.adapter.modelId;
   const { value } = await runWithRetry(
-    async () =>
-      options.adapter.stream(request, {
-        signal,
-        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-        ...(options.headers === undefined ? {} : { headers: options.headers }),
-        requestId: options.requestId,
-        logger: options.logger,
-      }),
+    async () => {
+      const openController = new AbortController();
+      const timer =
+        options.requestTimeoutMs > 0
+          ? setTimeout(() => {
+              openController.abort(new Error("Lyrionix request timeout"));
+            }, options.requestTimeoutMs)
+          : undefined;
+      const attemptSignal = AbortSignal.any([signal, openController.signal]);
+      try {
+        return await raceSignal(
+          options.adapter.stream(request, {
+            signal: attemptSignal,
+            ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+            ...(options.headers === undefined ? {} : { headers: options.headers }),
+            requestId: options.requestId,
+            logger: options.logger,
+          }),
+          openController.signal,
+        );
+      } catch (error) {
+        if (openController.signal.aborted && !signal.aborted) {
+          throw timeoutError(options.requestTimeoutMs, provider, model);
+        }
+        throw error;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    },
     {
       policy: options.retry,
-      signal: options.signal,
+      signal,
+      totalTimeoutMs,
       onRetry: ({ attempt, error, delayMs }) => {
         emitLog(options.logger, {
           level: "warn",
-          message: `Retrying ${options.adapter.providerId} stream open after ${error.code}`,
+          message: `Retrying ${provider} stream open after ${error.code}`,
           code: error.code,
-          provider: options.adapter.providerId,
-          model: options.adapter.modelId,
+          provider,
+          model,
           requestId: options.requestId,
           attempt,
           durationMs: delayMs,
@@ -447,15 +504,6 @@ async function openStream(
     },
   );
   return value.parts;
-}
-
-function parseToolArguments(raw: string): unknown {
-  if (raw.trim().length === 0) return {};
-  try {
-    return JSON.parse(raw) as unknown;
-  } catch {
-    return { __unparsed: raw };
-  }
 }
 
 function buildStepContent(
@@ -477,6 +525,7 @@ function buildStepContent(
     });
   }
   for (const [toolCallId, call] of calls) {
+    if (!call.completed) continue;
     entries.push({
       partIndex: call.partIndex,
       part: {

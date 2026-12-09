@@ -72,13 +72,18 @@ export class LyrionixStream<T = unknown> implements AsyncIterableIterator<Stream
   async return(): Promise<IteratorResult<StreamEvent, GenerateResult<T>>> {
     this.#gate.close();
     this.#controller.abort();
-    const outcome = await this.#iterator.return(undefined as never);
-    this.#result = outcome.value as GenerateResult<T>;
-    return outcome;
+    if (this.#result) return { value: this.#result, done: true };
+    // Drain the generator so `runStream` emits its terminal cancellation events
+    // and any conversation persistence finalizer saves the partial cancelled turn.
+    for (;;) {
+      const outcome = await this.next();
+      if (outcome.done) return outcome;
+    }
   }
 
   throw(error?: unknown): Promise<IteratorResult<StreamEvent, GenerateResult<T>>> {
     this.#gate.close();
+    this.#controller.abort(error);
     return this.#iterator.throw(error);
   }
 
