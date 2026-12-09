@@ -1,7 +1,12 @@
-import { StructuredOutputError } from "./errors/index.js";
+import { StructuredOutputError, UnsupportedFeatureError } from "./errors/index.js";
 import type { ConversionWarning, ModelCapabilities, StructuredOutputMode } from "./model/types.js";
 import type { OutputSpecForModel } from "./provider/contract.js";
-import { formatSchemaPath, type JsonSchema, type StandardSchemaV1 } from "./standard-schema.js";
+import {
+  extractStandardJsonSchema,
+  formatSchemaPath,
+  type JsonSchema,
+  type StandardSchemaV1,
+} from "./standard-schema.js";
 
 export interface OutputRequest<T = unknown> {
   /** Any Standard Schema v1 validator; its output type is preserved. */
@@ -46,6 +51,16 @@ export function resolveOutputMode(
     };
   }
 
+  if (
+    requested === "provider" &&
+    (cap === "prompt" || cap === "unsupported" || cap === "json-mode")
+  ) {
+    throw new UnsupportedFeatureError({
+      message: `Provider ${provider} does not support provider-enforced structured output for this model (capability: ${cap}).`,
+      provider,
+    });
+  }
+
   if (cap === "native") return { mode: "native", providerEnforced: true, warnings: [] };
   if (cap === "json-mode") {
     return { mode: "json-mode", providerEnforced: false, warnings: [] };
@@ -64,10 +79,10 @@ export function resolveOutputMode(
     };
   }
 
-  // 'unknown': try native, adapters fall back when the provider rejects it.
+  // 'unknown': try native, but never claim provider enforcement when unverified.
   return {
     mode: "native",
-    providerEnforced: true,
+    providerEnforced: false,
     warnings: [
       {
         code: "STRUCTURED_OUTPUT_EMULATED",
@@ -80,16 +95,29 @@ export function resolveOutputMode(
 
 /** Resolve the JSON Schema used on the wire, failing fast when none exists. */
 export function resolveWireSchema(
-  spec: { jsonSchema?: JsonSchema; name?: string },
+  spec: { jsonSchema?: JsonSchema; schema?: unknown; name?: string },
   what: string,
   provider: string,
 ): JsonSchema {
-  if (spec.jsonSchema !== undefined) return spec.jsonSchema;
+  const schema = spec.jsonSchema ?? extractStandardJsonSchema(spec.schema);
+  if (schema !== undefined) return schema;
   throw new StructuredOutputError({
     message: `No JSON Schema available for ${what}. Providers need a JSON Schema on the wire: pass \`jsonSchema\` alongside your validator (Standard Schema standardizes validation, not JSON Schema introspection).`,
     provider,
     code: "INVALID_REQUEST_SCHEMA",
   });
+}
+
+export function isProviderEnforcedOutput(
+  requestOutput: OutputSpecForModel | undefined,
+  capabilities: ModelCapabilities,
+  warnings: readonly ConversionWarning[],
+): boolean {
+  return (
+    requestOutput?.mode === "native" &&
+    capabilities.structuredOutput === "native" &&
+    !warnings.some((warning) => warning.code === "STRUCTURED_OUTPUT_EMULATED")
+  );
 }
 
 export interface OutputValidation<T> {

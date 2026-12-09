@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Lyrionix } from "../src/index.js";
+import { Lyrionix, UnsupportedFeatureError } from "../src/index.js";
+import { unknownCapabilities } from "../src/model/types.js";
 import { mockProvider } from "../src/testing.js";
 import { testSchema } from "./helpers.js";
 
@@ -116,5 +117,69 @@ describe("structured output", () => {
       output: { schema: personSchema, jsonSchema: personSchema.jsonSchema },
     });
     expect(result.output).toEqual({ name: "Ada", age: 36 });
+  });
+
+  it("reports providerEnforcedOutput: false when mode:'prompt' is forced on a native model", async () => {
+    const provider = mockProvider({
+      scripts: [{ text: '{"name":"Ada","age":36}' }],
+      capabilities: { structuredOutput: "native" },
+    });
+    const ai = new Lyrionix({ providers: { mock: provider } });
+    const result = await ai.generate({
+      model: "mock/mock-model",
+      prompt: "who?",
+      output: { schema: personSchema, jsonSchema: personSchema.jsonSchema, mode: "prompt" },
+    });
+    expect(result.providerEnforcedOutput).toBe(false);
+    expect(result.warnings.some((w) => w.code === "STRUCTURED_OUTPUT_EMULATED")).toBe(true);
+  });
+
+  it("rejects mode:'provider' on a model that only supports prompt-shaped output", async () => {
+    const provider = mockProvider({
+      scripts: [{ text: '{"name":"Ada","age":36}' }],
+      capabilities: { structuredOutput: "prompt" },
+    });
+    const ai = new Lyrionix({ providers: { mock: provider } });
+    await expect(
+      ai.generate({
+        model: "mock/mock-model",
+        prompt: "who?",
+        output: { schema: personSchema, jsonSchema: personSchema.jsonSchema, mode: "provider" },
+      }),
+    ).rejects.toThrow(UnsupportedFeatureError);
+    expect(provider.calls).toHaveLength(0);
+  });
+
+  it("reports providerEnforcedOutput: false and one warning when structuredOutput is unknown", async () => {
+    const provider = mockProvider({
+      scripts: [{ text: '{"name":"Ada","age":36}' }],
+      capabilities: { ...unknownCapabilities(), structuredOutput: "unknown" },
+    });
+    const ai = new Lyrionix({ providers: { mock: provider } });
+    const result = await ai.generate({
+      model: "mock/mock-model",
+      prompt: "who?",
+      output: { schema: personSchema, jsonSchema: personSchema.jsonSchema },
+    });
+    expect(result.providerEnforcedOutput).toBe(false);
+    expect(result.warnings.filter((w) => w.code === "STRUCTURED_OUTPUT_EMULATED")).toHaveLength(1);
+  });
+
+  it("resolves wire schema from Standard JSON Schema extension (~standard.jsonSchema)", async () => {
+    const provider = mockProvider({ scripts: [{ text: '{"name":"Ada","age":36}' }] });
+    const ai = new Lyrionix({ providers: { mock: provider } });
+    const standardJsonSchema = {
+      "~standard": {
+        ...personSchema["~standard"],
+        jsonSchema: personSchema.jsonSchema,
+      },
+    };
+    const result = await ai.generate({
+      model: "mock/mock-model",
+      prompt: "who?",
+      output: { schema: standardJsonSchema },
+    });
+    expect(result.output).toEqual({ name: "Ada", age: 36 });
+    expect(provider.calls[0]?.output?.jsonSchema).toEqual(personSchema.jsonSchema);
   });
 });

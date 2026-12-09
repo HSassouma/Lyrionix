@@ -50,6 +50,19 @@ export function isStandardSchema(value: unknown): value is StandardSchemaV1 {
   );
 }
 
+/** Extract a wire JSON Schema from the Standard JSON Schema extension when present. */
+export function extractStandardJsonSchema(schema: unknown): JsonSchema | undefined {
+  if (!isStandardSchema(schema)) return undefined;
+  const extension = (schema["~standard"] as { jsonSchema?: unknown }).jsonSchema;
+  if (typeof extension === "function") {
+    const produced = (extension as () => unknown)();
+    return typeof produced === "object" && produced !== null ? (produced as JsonSchema) : undefined;
+  }
+  return typeof extension === "object" && extension !== null
+    ? (extension as JsonSchema)
+    : undefined;
+}
+
 /** A JSON Schema document, as required on the wire by every provider we target. */
 export type JsonSchema = Record<string, unknown>;
 
