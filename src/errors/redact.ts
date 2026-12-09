@@ -1,5 +1,5 @@
 const SENSITIVE_KEY =
-  /^(authorization|api[-_]?key|x-api-key|key|token|access[-_]?token|secret|password|credential|session[-_]?token)$/i;
+  /^(authorization|api[-_]?key|x[-_](?:goog[-_])?api[-_]?key|key|token|access[-_]?token|secret|password|credential|session[-_]?token)$/i;
 const BEARER = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g;
 const SECRET_LIKE = /\b(sk-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{10,})\b/g;
 

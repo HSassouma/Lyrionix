@@ -1,7 +1,14 @@
 import { InsecureCredentialError, InvalidRequestError } from "../errors/index.js";
 import { emitLog, type Logger } from "../logging.js";
+import { systemText } from "../model/parts.js";
+import type { ProviderMetadata } from "../model/types.js";
 import type { JsonSchema } from "../standard-schema.js";
-import type { BrowserAccess, OutputSpecForModel } from "../provider/contract.js";
+import type {
+  BrowserAccess,
+  CallOptions,
+  ModelRequest,
+  OutputSpecForModel,
+} from "../provider/contract.js";
 
 export interface CredentialConfig {
   apiKey?: string;
@@ -100,6 +107,73 @@ export function outputPrompt(spec: OutputSpecForModel): string | undefined {
 export function jsonSchemaName(spec: OutputSpecForModel, fallback: string): string {
   const raw = spec.name ?? fallback;
   return raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "output";
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function stringifyJson(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value) ?? "null";
+  } catch {
+    return String(value);
+  }
+}
+
+export function parseToolArguments(raw: string): unknown {
+  if (raw.trim().length === 0) return {};
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return { __unparsed: raw };
+  }
+}
+
+export function isUnparsedToolInput(input: unknown, inputRaw?: string): boolean {
+  if (!isRecord(input) || typeof input["__unparsed"] !== "string") return false;
+  return (
+    Object.keys(input).length === 1 && (inputRaw === undefined || input["__unparsed"] === inputRaw)
+  );
+}
+
+export function resolveInstructions(request: ModelRequest): string | undefined {
+  const parts: string[] = [];
+  const hoisted = request.instructions?.filter((text) => text.length > 0).join("\n\n");
+  if (hoisted) parts.push(hoisted);
+  const inline = systemText(request.messages);
+  if (inline) parts.push(inline);
+  return parts.length > 0 ? parts.join("\n\n") : undefined;
+}
+
+export function applyProviderOptions(
+  body: object,
+  providerOptions: ProviderMetadata | undefined,
+  provider: string,
+): void {
+  const extra = providerOptions?.[provider];
+  if (!isRecord(extra)) return;
+  const target = body as Record<string, unknown>;
+  for (const [key, value] of Object.entries(extra)) {
+    if (key in target) continue;
+    target[key] = value;
+  }
+}
+
+export function callTransportOptions(
+  provider: string,
+  model: string,
+  options: CallOptions,
+  providerFetch?: typeof fetch,
+): { provider: string; model: string; signal?: AbortSignal; fetch?: typeof fetch } {
+  const resolvedFetch = options.fetch ?? providerFetch;
+  return {
+    provider,
+    model,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(resolvedFetch === undefined ? {} : { fetch: resolvedFetch }),
+  };
 }
 
 export type { JsonSchema };

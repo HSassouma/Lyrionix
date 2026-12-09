@@ -26,12 +26,15 @@ export function withTimeout(
 
   if (callerSignal?.aborted) {
     controller.abort(callerSignal.reason);
+  } else if (timeoutMs !== undefined && timeoutMs <= 0) {
+    didTimeout = true;
+    controller.abort(new Error("Lyrionix request timeout"));
   } else {
     callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
   }
 
   const timer =
-    timeoutMs !== undefined && timeoutMs > 0
+    !callerSignal?.aborted && timeoutMs !== undefined && timeoutMs > 0
       ? setTimeout(() => {
           didTimeout = true;
           if (!controller.signal.aborted) controller.abort(new Error("Lyrionix request timeout"));

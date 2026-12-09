@@ -55,29 +55,12 @@ export async function httpRequest(
     throw normalizeNetworkError(error, options.provider, options.model);
   }
 
-  const requestId =
-    response.headers.get("x-request-id") ??
-    response.headers.get("request-id") ??
-    response.headers.get("x-goog-request-id") ??
-    undefined;
+  const requestId = extractRequestId(response.headers);
 
   const text = await readBody(response, options);
 
   if (!response.ok) {
-    const body = safeJsonParse(text);
-    const extracted = extractProviderError(body);
-    throw normalizeHttpError({
-      status: response.status,
-      provider: options.provider,
-      ...(options.model === undefined ? {} : { model: options.model }),
-      message: extracted.message,
-      ...(extracted.providerType === undefined ? {} : { providerType: extracted.providerType }),
-      ...(extracted.providerCode === undefined ? {} : { providerCode: extracted.providerCode }),
-      ...(parseRetryAfter(response.headers.get("retry-after")) === undefined
-        ? {}
-        : { retryAfterMs: parseRetryAfter(response.headers.get("retry-after")) as number }),
-      ...(requestId === undefined ? {} : { requestId }),
-    });
+    throwHttpResponseError(response, text, options, requestId);
   }
 
   return {
@@ -101,7 +84,40 @@ export async function httpRequest(
   };
 }
 
-async function readBody(response: Response, options: HttpOptions): Promise<string> {
+export function extractRequestId(headers: Headers): string | undefined {
+  return (
+    headers.get("x-request-id") ??
+    headers.get("request-id") ??
+    headers.get("x-goog-request-id") ??
+    undefined
+  );
+}
+
+export function throwHttpResponseError(
+  response: Response,
+  text: string,
+  options: HttpOptions,
+  requestId = extractRequestId(response.headers),
+): never {
+  const body = safeJsonParse(text);
+  const extracted = extractProviderError(body ?? text);
+  const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
+  throw normalizeHttpError({
+    status: response.status,
+    provider: options.provider,
+    ...(options.model === undefined ? {} : { model: options.model }),
+    message:
+      extracted.message.length > 0 && extracted.message !== "Unknown provider error"
+        ? extracted.message
+        : `Request failed with status ${response.status}.`,
+    ...(extracted.providerType === undefined ? {} : { providerType: extracted.providerType }),
+    ...(extracted.providerCode === undefined ? {} : { providerCode: extracted.providerCode }),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    ...(requestId === undefined ? {} : { requestId }),
+  });
+}
+
+export async function readBody(response: Response, options: HttpOptions): Promise<string> {
   try {
     return await raceSignal(response.text(), options.signal);
   } catch (error) {

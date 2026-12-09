@@ -1,7 +1,7 @@
 import { LyrionixError, isAbortError } from "../errors/index.js";
-import { normalizeHttpError, normalizeStreamError, parseRetryAfter } from "../errors/normalize.js";
+import { normalizeStreamError } from "../errors/normalize.js";
 import { cancelledError, raceSignal } from "./abort.js";
-import { resolveFetch } from "./http.js";
+import { readBody, resolveFetch, throwHttpResponseError } from "./http.js";
 
 export interface SseEvent {
   event?: string;
@@ -49,24 +49,8 @@ export async function openSseResponse(
   }
 
   if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    let message = text;
-    try {
-      const parsed = JSON.parse(text) as { error?: { message?: string } };
-      if (typeof parsed.error?.message === "string") message = parsed.error.message;
-    } catch {
-      /* keep raw text */
-    }
-    throw normalizeHttpError({
-      status: response.status,
-      provider: options.provider,
-      ...(options.model === undefined ? {} : { model: options.model }),
-      message:
-        message.length > 0 ? message : `Stream request failed with status ${response.status}.`,
-      ...(parseRetryAfter(response.headers.get("retry-after")) === undefined
-        ? {}
-        : { retryAfterMs: parseRetryAfter(response.headers.get("retry-after")) as number }),
-    });
+    const text = await readBody(response, options).catch(() => "");
+    throwHttpResponseError(response, text, options);
   }
 
   if (!response.body) {
@@ -95,7 +79,7 @@ export async function* parseSse(
   try {
     for (;;) {
       if (options.signal?.aborted) break;
-      const { done, value } = await reader.read();
+      const { done, value } = await raceSignal(reader.read(), options.signal);
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -118,6 +102,11 @@ export async function* parseSse(
   } finally {
     // Always release the network resource, including on early consumer exit.
     await reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released */
+    }
   }
 }
 

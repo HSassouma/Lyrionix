@@ -28,7 +28,10 @@ const MESSAGE_OVERRIDES: ReadonlyArray<[RegExp, ErrorCode]> = [
   [/model.*(not found|does not exist|unsupported)/i, "MODEL_NOT_FOUND"],
   [/overloaded|capacity/i, "PROVIDER_OVERLOADED"],
   [/rate.?limit|quota/i, "RATE_LIMITED"],
-  [/invalid api key|incorrect api key|authentication|unauthorized/i, "AUTHENTICATION_FAILED"],
+  [
+    /invalid api key|api key (?:is )?(?:not valid|invalid|expired)|incorrect api key|authentication|unauthorized/i,
+    "AUTHENTICATION_FAILED",
+  ],
 ];
 
 function codeForStatus(status: number): ErrorCode {
@@ -135,9 +138,11 @@ export function extractProviderError(body: unknown): {
   const providerType =
     typeof nested.type === "string"
       ? nested.type
-      : typeof record.status === "string"
-        ? record.status
-        : undefined;
+      : typeof nested.status === "string"
+        ? nested.status
+        : typeof record.status === "string"
+          ? record.status
+          : undefined;
   const providerCode =
     typeof nested.code === "string" || typeof nested.code === "number"
       ? String(nested.code)
@@ -190,5 +195,44 @@ export function normalizeStreamError(
     ...(model === undefined ? {} : { model }),
     code: "PROVIDER_UNAVAILABLE",
     cause,
+  });
+}
+
+/** Map an in-stream provider error envelope (OpenAI/OpenRouter, Anthropic, Gemini) to a normalized error. */
+export function normalizeStreamErrorPayload(
+  payload: { message?: unknown; type?: unknown; code?: unknown; status?: unknown },
+  provider: string,
+  model?: string,
+): LyrionixError {
+  const type = typeof payload.type === "string" ? payload.type : undefined;
+  const rpcStatus = typeof payload.status === "string" ? payload.status : undefined;
+  const numericCode =
+    typeof payload.code === "number" && payload.code >= 400 && payload.code < 600
+      ? payload.code
+      : undefined;
+
+  let status = numericCode ?? 500;
+  if (numericCode === undefined) {
+    if (type === "overloaded_error") status = 529;
+    else if (type === "rate_limit_error" || rpcStatus === "RESOURCE_EXHAUSTED") status = 429;
+    else if (type === "authentication_error" || rpcStatus === "UNAUTHENTICATED") status = 401;
+    else if (type === "permission_error" || rpcStatus === "PERMISSION_DENIED") status = 403;
+    else if (type === "not_found_error" || rpcStatus === "NOT_FOUND") status = 404;
+    else if (type === "invalid_request_error" || rpcStatus === "INVALID_ARGUMENT") status = 400;
+  }
+
+  const providerType = type ?? rpcStatus;
+  const providerCode =
+    typeof payload.code === "string" || typeof payload.code === "number"
+      ? String(payload.code)
+      : undefined;
+
+  return normalizeHttpError({
+    status,
+    provider,
+    ...(model === undefined ? {} : { model }),
+    message: typeof payload.message === "string" ? payload.message : `${provider} stream error`,
+    ...(providerType === undefined ? {} : { providerType }),
+    ...(providerCode === undefined ? {} : { providerCode }),
   });
 }
