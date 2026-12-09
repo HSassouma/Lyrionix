@@ -4,6 +4,15 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "baseUrl": ".",
+    "paths": {
+      "lyrionix": ["./src/index.ts"],
+      "lyrionix/openai": ["./src/openai.ts"],
+      "lyrionix/anthropic": ["./src/anthropic.ts"],
+      "lyrionix/google": ["./src/google.ts"],
+      "lyrionix/testing": ["./src/testing.ts"],
+      "lyrionix/provider": ["./src/provider.ts"]
+    },
     "verbatimModuleSyntax": true,
     "strict": true,
     "noUncheckedIndexedAccess": true,
