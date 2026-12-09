@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Lyrionix } from "../src/index.js";
 import { openai } from "../src/openai.js";
-import { fakeFetch, jsonResponse, textResponse } from "./helpers.js";
+import { fakeFetch, jsonResponse, sseEvent, sseResponse, textResponse } from "./helpers.js";
 
 const okBody = {
   id: "chatcmpl_1",
@@ -139,5 +139,42 @@ describe("retry and timeout policy", () => {
       retry: false,
     });
     await expect(ai.generate({ model: "openai/gpt-4.1", prompt: "hi" })).rejects.toBeDefined();
+  });
+
+  it("retries opening a stream on 503 and then succeeds", async () => {
+    const transport = fakeFetch([
+      jsonResponse({ error: { message: "unavailable" } }, { status: 503 }),
+      sseResponse([
+        sseEvent({ choices: [{ delta: { content: "ok" } }] }),
+        sseEvent({ choices: [{ delta: {}, finish_reason: "stop" }] }),
+        "data: [DONE]\n\n",
+      ]),
+    ]);
+    const ai = new Lyrionix({
+      providers: { openai: openai({ apiKey: "test", fetch: transport.fetch }) },
+      retry: { maxAttempts: 2, initialDelayMs: 1 },
+    });
+
+    const result = await ai.stream({ model: "openai/gpt-4.1", prompt: "hi" }).result();
+    expect(result.text).toBe("ok");
+    expect(transport.calls).toHaveLength(2);
+  });
+
+  it("times out opening a stalled stream using requestTimeoutMs", async () => {
+    const transport = fakeFetch([
+      () =>
+        new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(jsonResponse(okBody)), 200);
+        }),
+    ]);
+    const ai = new Lyrionix({
+      providers: { openai: openai({ apiKey: "test", fetch: transport.fetch }) },
+      retry: false,
+    });
+
+    const result = await ai
+      .stream({ model: "openai/gpt-4.1", prompt: "hi", timeoutMs: 20 })
+      .result();
+    expect(result.error?.code).toBe("TIMEOUT");
   });
 });

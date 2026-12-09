@@ -6,7 +6,11 @@ import {
   isLyrionixError,
   toLyrionixError,
 } from "../src/errors/index.js";
-import { normalizeHttpError, parseRetryAfter } from "../src/errors/normalize.js";
+import {
+  extractProviderError,
+  normalizeHttpError,
+  parseRetryAfter,
+} from "../src/errors/normalize.js";
 import { redact, redactString } from "../src/errors/redact.js";
 
 describe("error model", () => {
@@ -84,6 +88,17 @@ describe("error model", () => {
     expect(wrapped.code).toBe("INTERNAL_ERROR");
     expect(wrapped.message).toBe("boom");
   });
+
+  it("extracts nested Gemini status as providerType", () => {
+    const extracted = extractProviderError({
+      error: { code: 400, message: "Bad argument", status: "INVALID_ARGUMENT" },
+    });
+    expect(extracted).toEqual({
+      message: "Bad argument",
+      providerType: "INVALID_ARGUMENT",
+      providerCode: "400",
+    });
+  });
 });
 
 describe("redaction", () => {
@@ -105,8 +120,13 @@ describe("redaction", () => {
     expect(() => redact(cyclic)).not.toThrow();
   });
 
-  it("redacts bearer tokens inside messages", () => {
+  it("redacts x-goog-api-key and bearer tokens inside messages", () => {
     expect(redactString("Authorization: Bearer abcdefghijklmnop")).toContain("[REDACTED]");
+    const redacted = redact({ "x-goog-api-key": "AIza-secret-value-12345" }) as Record<
+      string,
+      unknown
+    >;
+    expect(redacted["x-goog-api-key"]).toBe("[REDACTED]");
   });
 
   it("never leaks a planted key through error serialization", () => {
