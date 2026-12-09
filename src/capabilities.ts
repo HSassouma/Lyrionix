@@ -34,7 +34,7 @@ const textualCapabilities = (): ModelCapabilities => ({
   structuredOutput: "native",
   imageInput: true,
   reasoning: true,
-  reasoningReplay: true,
+  reasoningReplay: false,
   embeddings: false,
 });
 
