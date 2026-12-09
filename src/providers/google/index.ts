@@ -1,16 +1,24 @@
 import { InvalidRequestError } from "../../errors/index.js";
-import { normalizeHttpError, normalizeStreamError } from "../../errors/normalize.js";
+import {
+  normalizeHttpError,
+  normalizeStreamError,
+  normalizeStreamErrorPayload,
+} from "../../errors/normalize.js";
 import { httpRequest, joinUrl, safeJsonParse } from "../../kit/http.js";
 import { openSseResponse, parseSse } from "../../kit/sse.js";
 import {
+  applyProviderOptions,
   assertBrowserCredentialPolicy,
+  callTransportOptions,
+  isRecord,
   outputPrompt,
   resolveAuthHeaders,
   resolveBaseURL,
+  resolveInstructions,
   type CredentialConfig,
 } from "../../kit/provider.js";
 import { noopLogger } from "../../logging.js";
-import { partsOfType, systemText } from "../../model/parts.js";
+import { partsOfType } from "../../model/parts.js";
 import {
   emptyUsage,
   unknownCapabilities,
@@ -65,13 +73,13 @@ interface GeminiRequest {
     maxOutputTokens?: number;
     stopSequences?: string[];
     responseMimeType?: string;
-    responseSchema?: Record<string, unknown>;
+    responseJsonSchema?: Record<string, unknown>;
   };
   tools?: Array<{
     functionDeclarations: Array<{
       name: string;
       description: string;
-      parameters: Record<string, unknown>;
+      parametersJsonSchema: Record<string, unknown>;
     }>;
   }>;
   toolConfig?: {
@@ -93,11 +101,14 @@ interface GeminiResponse {
       role?: string;
       parts?: Array<{
         text?: string;
-        functionCall?: { name?: string; args?: Record<string, unknown> };
+        thought?: boolean;
+        thoughtSignature?: string;
+        functionCall?: { id?: string; name?: string; args?: Record<string, unknown> };
       }>;
     };
     finishReason?: string;
   }>;
+  error?: { code?: unknown; message?: unknown; status?: unknown };
   usageMetadata?: GeminiUsage;
   promptFeedback?: { blockReason?: string };
   modelVersion?: string;
@@ -113,7 +124,10 @@ export function google(options: GoogleProviderOptions = {}): ProviderAdapter {
     logger: noopLogger,
   });
 
-  const baseURL = resolveBaseURL(options, DEFAULT_BASE_URL);
+  const fallbackBaseURL = options.apiVersion
+    ? `https://generativelanguage.googleapis.com/${options.apiVersion.replace(/^\/+|\/+$/g, "")}`
+    : DEFAULT_BASE_URL;
+  const baseURL = resolveBaseURL(options, fallbackBaseURL);
 
   return {
     providerId: PROVIDER,
@@ -137,12 +151,7 @@ class GeminiModel implements LanguageModel {
     this.modelId = modelId;
     this.#baseURL = baseURL;
     this.#options = options;
-    this.capabilities = GOOGLE_CAPABILITIES[modelId] ?? {
-      ...unknownCapabilities(),
-      streaming: true,
-      tools: true,
-      structuredOutput: "native",
-    };
+    this.capabilities = GOOGLE_CAPABILITIES[modelId] ?? unknownCapabilities();
   }
 
   async #headers(requestHeaders?: Record<string, string>): Promise<Record<string, string>> {
@@ -159,8 +168,8 @@ class GeminiModel implements LanguageModel {
     const params = request.params ?? {};
     const body: GeminiRequest = { contents };
 
-    const system = request.instructions?.join("\n\n") ?? systemText(request.messages);
-    if (system && system.length > 0) body.systemInstruction = { parts: [{ text: system }] };
+    const system = resolveInstructions(request);
+    if (system) body.systemInstruction = { parts: [{ text: system }] };
 
     const config: NonNullable<GeminiRequest["generationConfig"]> = {};
     if (params.temperature !== undefined) config.temperature = params.temperature;
@@ -180,15 +189,17 @@ class GeminiModel implements LanguageModel {
       const spec = request.output;
       if (spec.mode === "native" && spec.jsonSchema) {
         config.responseMimeType = "application/json";
-        config.responseSchema = spec.jsonSchema;
-      } else if (spec.mode === "json-mode") {
-        config.responseMimeType = "application/json";
-      }
-      const prompt = outputPrompt(spec);
-      if (prompt) {
-        body.systemInstruction = body.systemInstruction
-          ? { parts: [{ text: `${body.systemInstruction.parts[0]?.text ?? ""}\n\n${prompt}` }] }
-          : { parts: [{ text: prompt }] };
+        config.responseJsonSchema = spec.jsonSchema;
+      } else {
+        if (spec.mode === "json-mode") {
+          config.responseMimeType = "application/json";
+        }
+        const prompt = outputPrompt(spec);
+        if (prompt) {
+          body.systemInstruction = body.systemInstruction
+            ? { parts: [{ text: `${body.systemInstruction.parts[0]?.text ?? ""}\n\n${prompt}` }] }
+            : { parts: [{ text: prompt }] };
+        }
       }
     }
 
@@ -200,7 +211,7 @@ class GeminiModel implements LanguageModel {
           functionDeclarations: request.tools.map((tool) => ({
             name: tool.name,
             description: tool.description,
-            parameters: tool.inputSchema,
+            parametersJsonSchema: tool.inputSchema,
           })),
         },
       ];
@@ -219,13 +230,7 @@ class GeminiModel implements LanguageModel {
       });
     }
 
-    const providerOptions = request.providerOptions?.[PROVIDER];
-    if (isRecord(providerOptions)) {
-      for (const [key, value] of Object.entries(providerOptions)) {
-        if (key in body) continue;
-        (body as unknown as Record<string, unknown>)[key] = value;
-      }
-    }
+    applyProviderOptions(body, request.providerOptions, PROVIDER);
 
     return { body, warnings };
   }
@@ -240,14 +245,7 @@ class GeminiModel implements LanguageModel {
     const response = await httpRequest(
       this.#url("generateContent"),
       { method: "POST", headers: await this.#headers(options.headers), body: JSON.stringify(body) },
-      {
-        provider: PROVIDER,
-        model: this.modelId,
-        ...(options.signal === undefined ? {} : { signal: options.signal }),
-        ...(options.fetch === undefined && this.#options.fetch === undefined
-          ? {}
-          : { fetch: options.fetch ?? this.#options.fetch }),
-      },
+      callTransportOptions(PROVIDER, this.modelId, options, this.#options.fetch),
     );
 
     const json = response.json() as GeminiResponse;
@@ -267,12 +265,22 @@ class GeminiModel implements LanguageModel {
     const content: ContentPart[] = [];
     for (const part of candidate.content?.parts ?? []) {
       if (typeof part.text === "string" && part.text.length > 0) {
-        content.push({ type: "text", text: part.text });
+        if (part.thought) {
+          content.push({
+            type: "reasoning",
+            text: part.text,
+            ...(typeof part.thoughtSignature === "string"
+              ? { signature: part.thoughtSignature }
+              : {}),
+          });
+        } else {
+          content.push({ type: "text", text: part.text });
+        }
       } else if (part.functionCall) {
         const raw = JSON.stringify(part.functionCall.args ?? {});
         content.push({
           type: "tool-call",
-          toolCallId: `call_${content.length}`,
+          toolCallId: part.functionCall.id ?? `call_${content.length}`,
           toolName: part.functionCall.name ?? "unknown",
           input: part.functionCall.args ?? {},
           inputRaw: raw,
@@ -302,12 +310,7 @@ class GeminiModel implements LanguageModel {
       url: this.#url("streamGenerateContent"),
       headers: await this.#headers(options.headers),
       body: JSON.stringify(body),
-      provider: PROVIDER,
-      model: this.modelId,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      ...(options.fetch === undefined && this.#options.fetch === undefined
-        ? {}
-        : { fetch: options.fetch ?? this.#options.fetch }),
+      ...callTransportOptions(PROVIDER, this.modelId, options, this.#options.fetch),
     });
 
     return { parts: toStreamParts(response, this.modelId, options.signal, warnings) };
@@ -324,7 +327,9 @@ async function* toStreamParts(
   let finish: FinishReason = "unknown";
   let providerMetadata: ProviderMetadata | undefined;
   let toolCounter = 0;
-  let textIndex = 0;
+  const textIndex = 0;
+  const reasoningIndex = 1;
+  const toolBase = 2;
 
   try {
     for await (const event of parseSse(body, {
@@ -341,6 +346,9 @@ async function* toStreamParts(
         });
         continue;
       }
+      if (chunk.error) {
+        throw normalizeStreamErrorPayload(chunk.error, PROVIDER, model);
+      }
 
       if (chunk.usageMetadata) usage = mapUsage(chunk.usageMetadata);
       if (chunk.responseId !== undefined || chunk.modelVersion !== undefined) {
@@ -353,14 +361,36 @@ async function* toStreamParts(
       }
 
       const candidate = chunk.candidates?.[0];
-      if (!candidate) continue;
+      if (!candidate) {
+        const blocked = chunk.promptFeedback?.blockReason;
+        if (blocked) {
+          throw normalizeHttpError({
+            status: 400,
+            provider: PROVIDER,
+            model,
+            message: `Gemini blocked the prompt (${blocked}).`,
+          });
+        }
+        continue;
+      }
 
       for (const part of candidate.content?.parts ?? []) {
         if (typeof part.text === "string" && part.text.length > 0) {
-          yield { type: "text-delta", delta: part.text, partIndex: textIndex };
+          if (part.thought) {
+            yield {
+              type: "reasoning-delta",
+              delta: part.text,
+              partIndex: reasoningIndex,
+              ...(typeof part.thoughtSignature === "string"
+                ? { signature: part.thoughtSignature }
+                : {}),
+            };
+          } else {
+            yield { type: "text-delta", delta: part.text, partIndex: textIndex };
+          }
         } else if (part.functionCall) {
-          const id = `call_${toolCounter}`;
-          const partIndex = toolCounter + 1;
+          const id = part.functionCall.id ?? `call_${toolCounter}`;
+          const partIndex = toolBase + toolCounter;
           toolCounter += 1;
           const args = JSON.stringify(part.functionCall.args ?? {});
           yield {
@@ -380,7 +410,8 @@ async function* toStreamParts(
     throw normalizeStreamError(error, PROVIDER, model);
   }
 
-  textIndex = 0;
+  if (signal?.aborted) return;
+
   yield {
     type: "finish",
     finishReason: finish,
@@ -459,19 +490,7 @@ function convertMessage(message: Message, warnings: ConversionWarning[]): Gemini
         parts.push({ text: part.text });
         break;
       case "image":
-        parts.push(
-          part.source.type === "base64"
-            ? { inlineData: { mimeType: part.source.mediaType, data: part.source.data } }
-            : { fileData: { mimeType: part.mediaType, fileUri: part.source.url } },
-        );
-        break;
       case "file":
-        parts.push(
-          part.source.type === "base64"
-            ? { inlineData: { mimeType: part.source.mediaType, data: part.source.data } }
-            : { fileData: { mimeType: part.mediaType, fileUri: part.source.url } },
-        );
-        break;
       case "audio":
         parts.push(
           part.source.type === "base64"
@@ -532,8 +551,4 @@ function mapUsage(usage: GeminiUsage | undefined): Usage {
   }
   if (typeof usage.thoughtsTokenCount === "number") out.reasoningTokens = usage.thoughtsTokenCount;
   return out;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

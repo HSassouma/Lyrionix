@@ -119,7 +119,12 @@ describe("Google Gemini adapter", () => {
           inputSchema: {
             "~standard": { version: 1, vendor: "t", validate: (v) => ({ value: v }) },
           },
-          inputJsonSchema: { type: "object", properties: { city: { type: "string" } } },
+          inputJsonSchema: {
+            type: "object",
+            properties: { city: { type: "string" } },
+            required: ["city"],
+            additionalProperties: false,
+          },
           execute: () => ({ tempC: 20 }),
         },
       ],
@@ -133,12 +138,23 @@ describe("Google Gemini adapter", () => {
             {
               name: "get_weather",
               description: "Get weather",
-              parameters: { type: "object", properties: { city: { type: "string" } } },
+              parametersJsonSchema: {
+                type: "object",
+                properties: { city: { type: "string" } },
+                required: ["city"],
+                additionalProperties: false,
+              },
             },
           ],
         },
       ],
     });
+    const declaration = (
+      transport.calls[0]?.body as {
+        tools: Array<{ functionDeclarations: Array<Record<string, unknown>> }>;
+      }
+    ).tools[0]?.functionDeclarations[0];
+    expect(declaration).not.toHaveProperty("parameters");
     expect(result.steps[0]?.content[0]).toMatchObject({
       type: "tool-call",
       toolName: "get_weather",
@@ -154,7 +170,7 @@ describe("Google Gemini adapter", () => {
     expect(toolResponse).toMatchObject({ functionResponse: { name: "get_weather" } });
   });
 
-  it("sends responseSchema for native structured output", async () => {
+  it("sends the full JSON Schema for native structured output", async () => {
     const { ai, transport } = client([
       jsonResponse({
         ...textBody,
@@ -168,17 +184,75 @@ describe("Google Gemini adapter", () => {
       prompt: "hi",
       output: {
         schema: { "~standard": { version: 1, vendor: "t", validate: (v) => ({ value: v }) } },
-        jsonSchema: { type: "object", properties: { a: { type: "string" } } },
+        jsonSchema: {
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+          additionalProperties: false,
+        },
       },
     });
 
     expect(transport.calls[0]?.body).toMatchObject({
       generationConfig: {
         responseMimeType: "application/json",
-        responseSchema: { type: "object", properties: { a: { type: "string" } } },
+        responseJsonSchema: {
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+          additionalProperties: false,
+        },
       },
     });
+    const generationConfig = (
+      transport.calls[0]?.body as { generationConfig: Record<string, unknown> }
+    ).generationConfig;
+    expect(generationConfig).not.toHaveProperty("responseSchema");
     expect(result.providerEnforcedOutput).toBe(true);
+  });
+
+  it("normalizes an invalid API key returned as HTTP 400", async () => {
+    const { ai } = client([
+      jsonResponse(
+        {
+          error: {
+            code: 400,
+            message: "API key not valid. Please pass a valid API key.",
+            status: "INVALID_ARGUMENT",
+          },
+        },
+        { status: 400 },
+      ),
+    ]);
+
+    await expect(
+      ai.generate({ model: "google/gemini-2.5-flash", prompt: "hi" }),
+    ).rejects.toMatchObject({
+      code: "AUTHENTICATION_FAILED",
+      statusCode: 400,
+    });
+  });
+
+  it("normalizes an invalid API key returned as HTTP 401", async () => {
+    const { ai } = client([
+      jsonResponse(
+        {
+          error: {
+            code: 401,
+            message: "API key not valid. Please pass a valid API key.",
+            status: "UNAUTHENTICATED",
+          },
+        },
+        { status: 401 },
+      ),
+    ]);
+
+    await expect(
+      ai.generate({ model: "google/gemini-2.5-flash", prompt: "hi" }),
+    ).rejects.toMatchObject({
+      code: "AUTHENTICATION_FAILED",
+      statusCode: 401,
+    });
   });
 
   it("maps a safety block to CONTENT_FILTERED", async () => {
@@ -243,5 +317,60 @@ describe("Google Gemini adapter", () => {
 
     const end = events.find((event) => event.type === "tool-call-end");
     expect(end).toMatchObject({ input: { city: "Rome" } });
+  });
+
+  it("honours apiVersion and separates thought parts from text", async () => {
+    const transport = fakeFetch([
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [{ text: "internal thought", thought: true }, { text: "Visible answer" }],
+            },
+            finishReason: "STOP",
+          },
+        ],
+      }),
+    ]);
+    const ai = new Lyrionix({
+      providers: {
+        google: google({ apiKey: "AIza-test", apiVersion: "v1", fetch: transport.fetch }),
+      },
+      retry: false,
+    });
+
+    const result = await ai.generate({ model: "google/gemini-2.5-flash", prompt: "hi" });
+    expect(transport.calls[0]?.url).toBe(
+      "https://generativelanguage.googleapis.com/v1/models/gemini-2.5-flash:generateContent",
+    );
+    expect(result.text).toBe("Visible answer");
+    expect(result.message.parts).toEqual([
+      { type: "reasoning", text: "internal thought" },
+      { type: "text", text: "Visible answer" },
+    ]);
+  });
+
+  it("normalizes in-stream errors and safety blocks", async () => {
+    const { ai: errAi } = client([
+      sseResponse([
+        sseEvent({
+          error: { code: 429, message: "Quota exceeded", status: "RESOURCE_EXHAUSTED" },
+        }),
+      ]),
+    ]);
+    const errResult = await errAi
+      .stream({ model: "google/gemini-2.5-flash", prompt: "hi" })
+      .result();
+    expect(errResult.error?.code).toBe("RATE_LIMITED");
+    expect(errResult.error?.details).toMatchObject({ providerType: "RESOURCE_EXHAUSTED" });
+
+    const { ai: blockAi } = client([
+      sseResponse([sseEvent({ promptFeedback: { blockReason: "SAFETY" } })]),
+    ]);
+    const blockResult = await blockAi
+      .stream({ model: "google/gemini-2.5-flash", prompt: "hi" })
+      .result();
+    expect(blockResult.error?.code).toBe("CONTENT_FILTERED");
   });
 });
