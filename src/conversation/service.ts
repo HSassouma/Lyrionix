@@ -287,5 +287,18 @@ function parseExport(data: unknown): ConversationExport {
       message: "Imported conversation is missing its messages array.",
     });
   }
+  for (const [index, entry] of record.messages.entries()) {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      typeof (entry as { role?: unknown }).role !== "string" ||
+      !Array.isArray((entry as { parts?: unknown }).parts)
+    ) {
+      throw new SerializationError({
+        message: `Imported conversation has an invalid message at index ${index}.`,
+        details: { index },
+      });
+    }
+  }
   return record as ConversationExport;
 }

@@ -195,6 +195,54 @@ describe("conversations and chat", () => {
 
     const original = await ai.conversations.getMessage(conversation.id, first.message.id);
     expect(original?.supersededBy).toBeDefined();
+    expect(regenerated.message.supersedes).toBe(first.message.id);
+  });
+
+  it("keeps the original message active if regenerate() fails", async () => {
+    const { ai } = setup([
+      { text: "first" },
+      { error: new InvalidRequestError({ message: "provider failed" }) },
+    ]);
+    const conversation = await ai.conversations.create({});
+    const first = await ai.chat({
+      conversationId: conversation.id,
+      model: "mock/mock-model",
+      message: { role: "user", content: "hi" },
+    });
+
+    await expect(
+      ai.regenerate({
+        conversationId: conversation.id,
+        messageId: first.message.id,
+        model: "mock/mock-model",
+      }),
+    ).rejects.toThrow(/provider failed/);
+
+    const original = await ai.conversations.getMessage(conversation.id, first.message.id);
+    expect(original?.supersededBy).toBeUndefined();
+    const history = await ai.conversations.history(conversation.id);
+    expect(history).toHaveLength(2);
+    expect(history[1]?.id).toBe(first.message.id);
+  });
+
+  it("does not persist user message if chat() fails validation when both message and prompt are passed", async () => {
+    const { ai } = setup([{ text: "never" }]);
+    const conversation = await ai.conversations.create({});
+
+    await expect(
+      ai.chat({
+        conversationId: conversation.id,
+        model: "mock/mock-model",
+        message: { role: "user", content: "hi" },
+        prompt: "duplicate",
+      }),
+    ).rejects.toThrow(/not both/);
+
+    const history = await ai.conversations.history(conversation.id, {
+      includeFailed: true,
+      includeIncomplete: true,
+    });
+    expect(history).toHaveLength(0);
   });
 
   it("round-trips an exported conversation", async () => {

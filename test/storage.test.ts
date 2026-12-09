@@ -115,4 +115,20 @@ describe("MemoryStore", () => {
     const conversation = await store.createConversation({});
     await expect(store.listMessages(conversation.id, { limit: 0 })).rejects.toThrow(StorageError);
   });
+
+  it("isolates stored metadata and message parts from caller mutation", async () => {
+    const store = new MemoryStore();
+    const meta = { tag: "initial" };
+    const conversation = await store.createConversation({ metadata: meta });
+    meta.tag = "mutated";
+    expect((await store.getConversation(conversation.id))?.metadata).toEqual({ tag: "initial" });
+
+    const appended = await store.appendMessages(conversation.id, [message("a")]);
+    const partsPatch = [{ type: "text" as const, text: "updated" }];
+    await store.updateMessage(conversation.id, appended.messages[0]!.id, { parts: partsPatch });
+    partsPatch[0]!.text = "mutated";
+
+    const stored = await store.getMessage(conversation.id, appended.messages[0]!.id);
+    expect(stored?.parts).toEqual([{ type: "text", text: "updated" }]);
+  });
 });

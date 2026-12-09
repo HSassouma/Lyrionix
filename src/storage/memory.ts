@@ -38,9 +38,8 @@ export class MemoryStore implements ConversationStore {
   async createConversation(input: NewConversation): Promise<Conversation> {
     const id = input.id ?? newId("conv");
     if (this.#conversations.has(id)) {
-      throw new StorageError({
+      throw new StorageConflictError({
         message: `Conversation "${id}" already exists.`,
-        code: "STORAGE_CONFLICT",
         details: { id },
       });
     }
@@ -55,7 +54,7 @@ export class MemoryStore implements ConversationStore {
     };
     if (input.ownerId !== undefined) conversation.ownerId = input.ownerId;
     if (input.title !== undefined) conversation.title = input.title;
-    if (input.metadata !== undefined) conversation.metadata = input.metadata;
+    if (input.metadata !== undefined) conversation.metadata = structuredClone(input.metadata);
     this.#conversations.set(id, conversation);
     this.#messages.set(id, []);
     return cloneConversation(conversation);
@@ -97,7 +96,7 @@ export class MemoryStore implements ConversationStore {
 
     if (patch.title !== undefined) conversation.title = patch.title;
     if (patch.ownerId !== undefined) conversation.ownerId = patch.ownerId;
-    if (patch.metadata !== undefined) conversation.metadata = patch.metadata;
+    if (patch.metadata !== undefined) conversation.metadata = structuredClone(patch.metadata);
     conversation.updatedAt = nowIso();
     conversation.revision += 1;
     return cloneConversation(conversation);
@@ -181,10 +180,12 @@ export class MemoryStore implements ConversationStore {
       throw new StorageError({ code: "STORAGE_NOT_FOUND", message: "Message disappeared." });
     }
     const updated: Message = { ...current };
-    if (patch.parts !== undefined) updated.parts = patch.parts;
+    if (patch.parts !== undefined) updated.parts = structuredClone(patch.parts);
     if (patch.status !== undefined) updated.status = patch.status;
-    if (patch.metadata !== undefined) updated.metadata = patch.metadata;
-    if (patch.providerMetadata !== undefined) updated.providerMetadata = patch.providerMetadata;
+    if (patch.metadata !== undefined) updated.metadata = structuredClone(patch.metadata);
+    if (patch.providerMetadata !== undefined) {
+      updated.providerMetadata = structuredClone(patch.providerMetadata);
+    }
     if (patch.supersededBy !== undefined) updated.supersededBy = patch.supersededBy;
     updated.updatedAt = nowIso();
     list[index] = updated;
@@ -204,6 +205,7 @@ export class MemoryStore implements ConversationStore {
     list.splice(index, 1);
     const conversation = this.#requireConversation(conversationId);
     conversation.messageCount = list.length;
+    conversation.updatedAt = nowIso();
     conversation.revision += 1;
   }
 
