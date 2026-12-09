@@ -34,10 +34,10 @@ This page is part of the product, not an afterthought. Everything here is a deli
 | Claim | How it was verified |
 | --- | --- |
 | TypeScript strict build | `tsc --noEmit` in CI |
-| Unit/integration behaviour | 122 deterministic tests, no network |
+| Unit/integration behaviour | 148 deterministic offline tests, no network |
 | Provider wire formats | Fixture-based request/response tests per adapter |
 | Streaming lifecycle | Invariant assertions over recorded event arrays |
 | Package correctness | `publint`, `attw` (node16 + bundler), export-graph script, ESM + CJS import smoke |
-| Live provider calls | **Not executed** in this environment — no credentials were available. Adapters are verified against documented wire formats and fixtures only. |
+| Live provider calls | **Not executed** in this environment — no credentials were available (and Gemini live generation additionally requires active billing/quota on the caller's Google account). Adapters are verified against documented wire formats and offline fixtures only. |
 | Browser runtime | Not executed in a browser; the browser column is derived from documented provider CORS policy plus the absence of `node:` imports. |
 | Node 22 / 24 / 26 | Node 24.20 was used locally; CI matrix covers 22, 24 and 26. |

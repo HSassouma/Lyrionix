@@ -22,6 +22,23 @@ const provider = openai({
 - `params.maxOutputTokens` is sent as `max_completion_tokens`.
 - Reasoning content is not sent back to the API; doing so produces a `REASONING_DROPPED` warning.
 
+### OpenAI-compatible gateways (including OpenRouter)
+
+OpenAI-compatible providers such as OpenRouter, Azure gateways, vLLM, and local servers use the `openai` adapter with a custom `baseURL` (there is no separate built-in OpenRouter adapter):
+
+```ts
+const provider = openai({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  baseURL: "https://openrouter.ai/api/v1",
+  headers: {
+    "http-referer": "https://your-app.example",
+    "x-title": "Your App",
+  },
+});
+```
+
+Models outside OpenAI's curated list report `unknown` capabilities (`provenance.source === "default"`) and `providerEnforcedOutput: false` unless you declare verified support with `ai.registerCapabilities()`.
+
 ## Anthropic
 
 ```ts
@@ -51,11 +68,12 @@ const provider = google({
 });
 ```
 
-- Endpoints used: `POST {baseURL}/models/{model}:generateContent` and `:streamGenerateContent?alt=sse`.
+- Endpoints used: `POST {baseURL}/models/{model}:generateContent` and `:streamGenerateContent?alt=sse` (`apiVersion` defaults to `"v1beta"` when `baseURL` is not overridden).
 - The key is sent as the `x-goog-api-key` header (never in the URL, so it does not leak into logs of the request line).
 - Roles map to `user` / `model`; `system` becomes `systemInstruction`.
-- Native structured output uses `responseMimeType: application/json` plus `responseSchema`.
+- Native structured output uses `responseMimeType: application/json` plus `responseJsonSchema` (full JSON Schema, including `additionalProperties`). Tool parameters use `parametersJsonSchema` for the same reason.
 - Prompt-level safety blocks surface as `CONTENT_FILTERED`.
+- Gemini reports an invalid key as HTTP 400 or 401 (`API key not valid`); it is normalized to `AUTHENTICATION_FAILED`, not `INVALID_REQUEST`. Live requests require an account/project with active Gemini API quota and billing; quota or billing rejections surface as `RATE_LIMITED` or `PERMISSION_DENIED`.
 
 ## Multiple providers in one client
 

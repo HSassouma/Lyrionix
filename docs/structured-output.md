@@ -67,7 +67,7 @@ result.providerEnforcedOutput; // boolean: did the provider enforce the schema?
 | `native` | JSON Schema sent in the provider's structured-output field | `true` |
 | `json-mode` | JSON mode plus prompt instructions | `false` |
 | `prompt` | Prompt-injected instructions only | `false` |
-| `unknown` | Attempts native, reports uncertainty | reflects the attempt |
+| `unknown` | Attempts native, reports uncertainty | `false` (unverified support is never reported as enforced) |
 | `unsupported` | Throws `UnsupportedFeatureError` before the request | — |
 
 OpenAI and Gemini support native schema enforcement for the curated models. Anthropic does not, so it is prompt-shaped and labelled as such — never presented as provider-enforced.
