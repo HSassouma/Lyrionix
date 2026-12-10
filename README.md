@@ -82,22 +82,22 @@ const { openai } = require("lyrionix/openai");
 
 | Guide | |
 | --- | --- |
-| [Introduction](docs/index.md) | What Lyrionix is and is not |
-| [Installation](docs/installation.md) | Install, first request, no-key quick start |
-| [Configuration](docs/configuration.md) | Client and request options |
-| [Providers](docs/providers.md) | OpenAI, Anthropic, Gemini setup and differences |
-| [Chat and conversations](docs/chat-and-conversations.md) | Persistence, statuses, edit, regenerate, export |
-| [Streaming](docs/streaming.md) | Events, invariants, projections, cancellation |
-| [Tools](docs/tools.md) | Definitions, validation, approval, limits |
-| [Structured output](docs/structured-output.md) | Schemas, modes, validation errors |
-| [Capabilities](docs/capabilities.md) | Tri-state data, provenance, overrides |
-| [Errors](docs/errors.md) | Codes, classes, retries, warnings |
-| [Storage](docs/storage.md) | The store contract and concurrency |
-| [Custom providers](docs/custom-providers.md) | Writing an adapter |
-| [Testing](docs/testing.md) | Mock provider, fixtures, contract checks |
-| [Runtimes and security](docs/runtimes-and-security.md) | Node, browsers, edge, credentials |
-| [API reference](docs/api-reference.md) | Every public export |
-| [Known limitations](docs/limitations.md) | What is not implemented, and why |
+| [Introduction](https://github.com/HSassouma/Lyrionix/blob/main/docs/index.md) | What Lyrionix is and is not |
+| [Installation](https://github.com/HSassouma/Lyrionix/blob/main/docs/installation.md) | Install, first request, no-key quick start |
+| [Configuration](https://github.com/HSassouma/Lyrionix/blob/main/docs/configuration.md) | Client and request options |
+| [Providers](https://github.com/HSassouma/Lyrionix/blob/main/docs/providers.md) | OpenAI, Anthropic, Gemini setup and differences |
+| [Chat and conversations](https://github.com/HSassouma/Lyrionix/blob/main/docs/chat-and-conversations.md) | Persistence, statuses, edit, regenerate, export |
+| [Streaming](https://github.com/HSassouma/Lyrionix/blob/main/docs/streaming.md) | Events, invariants, projections, cancellation |
+| [Tools](https://github.com/HSassouma/Lyrionix/blob/main/docs/tools.md) | Definitions, validation, approval, limits |
+| [Structured output](https://github.com/HSassouma/Lyrionix/blob/main/docs/structured-output.md) | Schemas, modes, validation errors |
+| [Capabilities](https://github.com/HSassouma/Lyrionix/blob/main/docs/capabilities.md) | Tri-state data, provenance, overrides |
+| [Errors](https://github.com/HSassouma/Lyrionix/blob/main/docs/errors.md) | Codes, classes, retries, warnings |
+| [Storage](https://github.com/HSassouma/Lyrionix/blob/main/docs/storage.md) | The store contract and concurrency |
+| [Custom providers](https://github.com/HSassouma/Lyrionix/blob/main/docs/custom-providers.md) | Writing an adapter |
+| [Testing](https://github.com/HSassouma/Lyrionix/blob/main/docs/testing.md) | Mock provider, fixtures, contract checks |
+| [Runtimes and security](https://github.com/HSassouma/Lyrionix/blob/main/docs/runtimes-and-security.md) | Node, browsers, edge, credentials |
+| [API reference](https://github.com/HSassouma/Lyrionix/blob/main/docs/api-reference.md) | Every public export |
+| [Known limitations](https://github.com/HSassouma/Lyrionix/blob/main/docs/limitations.md) | What is not implemented, and why |
 
 ## Examples
 
@@ -134,13 +134,14 @@ Node.js 22+ (ESM or CommonJS), or any runtime with `fetch`, `AbortSignal`, `Read
 
 ## Status
 
-`0.1.0` — first release. See [Known limitations](docs/limitations.md) for what is deliberately not implemented, and [the roadmap](ROADMAP.md) for what comes next.
+`0.1.0` — first release. See [Known limitations](https://github.com/HSassouma/Lyrionix/blob/main/docs/limitations.md) for what is deliberately not implemented, and [the roadmap](https://github.com/HSassouma/Lyrionix/blob/main/ROADMAP.md) for what comes next.
 
 ## Contributing
 
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull
-request, and report vulnerabilities privately per [SECURITY.md](SECURITY.md). Participation
-follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributions are welcome. Read [CONTRIBUTING.md](https://github.com/HSassouma/Lyrionix/blob/main/CONTRIBUTING.md) before
+opening a pull request, and report vulnerabilities privately per
+[SECURITY.md](https://github.com/HSassouma/Lyrionix/blob/main/SECURITY.md). Participation
+follows the [Code of Conduct](https://github.com/HSassouma/Lyrionix/blob/main/CODE_OF_CONDUCT.md).
 
 ## License
 

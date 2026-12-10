@@ -32,8 +32,6 @@
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
-    "CONTRIBUTING.md",
-    "CODE_OF_CONDUCT.md",
     "SECURITY.md"
   ],
   "exports": {
@@ -104,7 +102,8 @@
   "module": "./dist/index.js",
   "scripts": {
     "build": "tsdown",
-    "clean": "rm -rf dist coverage .tsbuildinfo",
+    "prepack": "npm run build",
+    "clean": "node -e \"const fs = require('node:fs'); for (const path of ['dist', 'coverage', '.tsbuildinfo']) fs.rmSync(path, { recursive: true, force: true });\"",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
